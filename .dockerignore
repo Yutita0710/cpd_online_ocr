@@ -1,0 +1,10 @@
+# ห้ามใส่ข้อมูลจริง (มีเลขบัตรประชาชน) ลงใน image
+out/
+*.csv
+*.xlsx
+*.pdf
+*.png
+__pycache__/
+models/OpenThai2.2-OCR-Text/.cache/
+models/OpenThai2.2-OCR-Text/pytorch/
+start_ocr_api.bat

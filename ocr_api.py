@@ -1,0 +1,200 @@
+"""OCR API สำหรับให้ PHP บน server เรียกมาที่เครื่องนี้ (ทางที่ 2)
+
+รับ:  POST /ocr   header X-Api-Key, body JSON
+        {"course_code": "69-06-001-1155-01",
+         "pdf_base64": "<ไฟล์ PDF เข้ารหัส base64>",
+         "people": [{"first_name": "...", "last_name": "..."}, ...]}   (ไม่ใส่ก็ได้)
+ส่งกลับ: {"ok": true, "rows": [...คอลัมน์เดียวกับชีต 3_ผล_OCR...], "pages_seconds": 9.1}
+      GET /health  -> {"ok": true}
+
+เรียกได้ 2 แบบ
+  ทางที่ 1  เบราว์เซอร์ในเครื่องนี้เรียก http://127.0.0.1:8765/ocr จากหน้าเว็บ admin_OCR
+            ต้องมี header Origin อยู่ใน OCR_ALLOWED_ORIGINS (ไม่ใช้ API key เพราะเบราว์เซอร์เก็บความลับไม่ได้)
+  ทางที่ 2  PHP บน server เรียกมา (ไม่มี Origin) ต้องส่ง X-Api-Key ให้ตรง OCR_API_KEY
+
+ตั้งค่าผ่าน environment
+  OCR_ALLOWED_ORIGINS  เว็บที่ยอมให้เรียกจากเบราว์เซอร์ คั่นด้วยจุลภาค เช่น "https://dev-eservice.tfac.or.th"
+  OCR_API_KEY          รหัสลับสำหรับทางที่ 2 (อย่างน้อย 16 ตัว) ไม่ใส่ = ปิดทางที่ 2
+  OCR_ALLOWED_IPS      IP ที่ยอมให้เรียกในทางที่ 2 คั่นด้วยจุลภาค (ไม่ใส่ = ทุก IP)
+  OCR_HOST             ค่าเริ่มต้น 127.0.0.1 (เครื่องนี้เท่านั้น) ใน Docker ใช้ 0.0.0.0 แต่เปิด port แค่ 127.0.0.1
+  OCR_PORT             ค่าเริ่มต้น 8765
+
+ความปลอดภัย
+  - ไฟล์ PDF และรายชื่อเก็บในโฟลเดอร์ชั่วคราว ลบทันทีหลัง OCR
+  - log ไม่บันทึกชื่อหรือเลขบัตร บันทึกแค่ รหัสหลักสูตร IP จำนวนแถว และเวลา
+  - OCR ทีละไฟล์ (มีคิวในตัว) กันเครื่องแรมเต็ม
+
+ใช้:  set OCR_API_KEY=xxxx && python ocr_api.py
+"""
+import base64
+import csv
+import hmac
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import ocr_sheet
+
+API_KEY = os.environ.get("OCR_API_KEY", "")
+ALLOWED_ORIGINS = {o.strip().rstrip("/") for o in os.environ.get("OCR_ALLOWED_ORIGINS", "").split(",") if o.strip()}
+ALLOWED_IPS = {ip.strip() for ip in os.environ.get("OCR_ALLOWED_IPS", "").split(",") if ip.strip()}
+HOST = os.environ.get("OCR_HOST", "127.0.0.1")
+PORT = int(os.environ.get("OCR_PORT", "8765"))
+MAX_BODY = 45 * 1024 * 1024          # PDF 30 MB หลังเข้ารหัส base64 ใหญ่ขึ้นประมาณ 1.37 เท่า
+COURSE_CODE = re.compile(r"^\d{2}-\d{2}-\d{3}-\d{3,4}-\d{2}$")
+
+OCR_LOCK = threading.Lock()          # OCR ทีละไฟล์
+OCR_ENGINE = None
+
+
+def log(message):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def cors_headers(self):
+        """ส่ง header CORS เฉพาะเว็บที่อนุญาต (เว็บอื่นเรียก 127.0.0.1 แล้วอ่านผลไม่ได้)"""
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        if origin and origin in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            # Chrome: หน้า https สาธารณะเรียก 127.0.0.1 ต้องได้คำตอบนี้ (Private Network Access)
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def send_json(self, status, data):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        """preflight จากเบราว์เซอร์"""
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        if origin not in ALLOWED_ORIGINS:
+            log(f"ปฏิเสธ preflight จาก {origin or '-'}")
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(204)
+        self.cors_headers()
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def allowed(self):
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        if origin:
+            # ทางที่ 1: เรียกจากเบราว์เซอร์ ต้องมาจากเว็บที่อนุญาต
+            if origin in ALLOWED_ORIGINS:
+                return True
+            log(f"ปฏิเสธ Origin {origin}")
+            self.send_json(403, {"ok": False, "error": "origin not allowed"})
+            return False
+        # ทางที่ 2: เรียกจาก server ต้องมี API key
+        if len(API_KEY) < 16:
+            self.send_json(401, {"ok": False, "error": "api key mode disabled"})
+            return False
+        ip = self.client_address[0]
+        if ALLOWED_IPS and ip not in ALLOWED_IPS:
+            log(f"ปฏิเสธ IP {ip}")
+            self.send_json(403, {"ok": False, "error": "ip not allowed"})
+            return False
+        key = self.headers.get("X-Api-Key", "")
+        if not hmac.compare_digest(key, API_KEY):
+            log(f"API key ไม่ถูกต้อง จาก {ip}")
+            self.send_json(401, {"ok": False, "error": "invalid api key"})
+            return False
+        return True
+
+    def do_GET(self):
+        if self.path != "/health":
+            self.send_json(404, {"ok": False, "error": "not found"})
+            return
+        if self.allowed():
+            self.send_json(200, {"ok": True})
+
+    def do_POST(self):
+        if self.path != "/ocr":
+            self.send_json(404, {"ok": False, "error": "not found"})
+            return
+        if not self.allowed():
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_BODY:
+            self.send_json(413, {"ok": False, "error": "file too large or empty"})
+            return
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            course_code = str(data.get("course_code", ""))
+            pdf = base64.b64decode(data.get("pdf_base64", ""), validate=True)
+            people = data.get("people") or []
+        except (ValueError, TypeError):
+            self.send_json(400, {"ok": False, "error": "invalid json"})
+            return
+        if not COURSE_CODE.match(course_code) or not pdf.startswith(b"%PDF-"):
+            self.send_json(400, {"ok": False, "error": "invalid course code or pdf"})
+            return
+
+        work = tempfile.mkdtemp(prefix="cpd_ocr_")
+        try:
+            pdf_path = os.path.join(work, "input.pdf")
+            with open(pdf_path, "wb") as f:
+                f.write(pdf)
+            list_path = None
+            if people:
+                list_path = os.path.join(work, "people.csv")
+                with open(list_path, "w", newline="", encoding="utf-8-sig") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["first_name", "last_name"])
+                    for person in people:
+                        writer.writerow([str(person.get("first_name", "")), str(person.get("last_name", ""))])
+            started = time.time()
+            with OCR_LOCK:
+                header = []  # บรรทัดหัวกระดาษ ใช้เทียบหน่วยงาน / หลักสูตร / วันที่
+                rows = ocr_sheet.process_pdf(pdf_path, list_path, OCR_ENGINE, header)
+            seconds = round(time.time() - started, 1)
+            log(f"OCR {course_code} จาก {self.client_address[0]}: {len(rows)} แถว {seconds} วินาที")
+            self.send_json(200, {"ok": True, "rows": rows, "header": header[:300], "seconds": seconds})
+        except Exception as e:  # noqa: BLE001  ส่งข้อความสั้นกลับ รายละเอียดอยู่ใน log
+            log(f"OCR {course_code} ผิดพลาด: {type(e).__name__}: {e}")
+            self.send_json(500, {"ok": False, "error": "ocr failed"})
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def log_message(self, fmt, *args):
+        pass  # ไม่ใช้ log ของ http.server (ใช้ log() แทน)
+
+
+def main():
+    global OCR_ENGINE
+    if not ALLOWED_ORIGINS and len(API_KEY) < 16:
+        sys.exit("ต้องตั้ง OCR_ALLOWED_ORIGINS (ทางที่ 1) หรือ OCR_API_KEY อย่างน้อย 16 ตัว (ทางที่ 2) ก่อนเปิด API")
+    if API_KEY and len(API_KEY) < 16:
+        sys.exit("OCR_API_KEY ต้องยาวอย่างน้อย 16 ตัวอักษร")
+    log("กำลังโหลดโมเดล OCR ...")
+    OCR_ENGINE = ocr_sheet.load_ocr()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    log(f"OCR API พร้อมที่ http://{HOST}:{PORT}")
+    log("เว็บที่เรียกจากเบราว์เซอร์ได้: " + (", ".join(sorted(ALLOWED_ORIGINS)) or "ไม่มี"))
+    if len(API_KEY) >= 16:
+        log("ทางที่ 2 (API key) เปิด, IP ที่อนุญาต: " + (", ".join(sorted(ALLOWED_IPS)) or "ทุก IP"))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("ปิด OCR API")
+
+
+if __name__ == "__main__":
+    main()

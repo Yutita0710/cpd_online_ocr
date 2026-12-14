@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# ผลลัพธ์ OCR / ข้อมูลจริง ไม่ขึ้น repo
+out/
+answer_key/
+result_sample.csv

@@ -1,0 +1,9 @@
+# แพ็กเกจสำหรับ OCR API (ocr_api.py + ocr_sheet.py) ทดสอบแล้วกับเวอร์ชันเหล่านี้บน Python 3.12
+# ใช้ onnxruntime ตัวเดียว (ไม่ติดตั้ง openvino) ให้ผลเหมือนที่ทดสอบบน Windows
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pymupdf==2.2
+onnxruntime==1.32.0
+pyclipper==1.4.0
+# evalsig.py ใช้ HOG ของ scikit-image เทียบลายเซ็นเช้า-บ่าย
+scikit-image==0.26.0
