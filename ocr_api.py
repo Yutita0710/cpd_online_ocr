@@ -163,10 +163,12 @@ class Handler(BaseHTTPRequestHandler):
             started = time.time()
             with OCR_LOCK:
                 header = []  # บรรทัดหัวกระดาษ ใช้เทียบหน่วยงาน / หลักสูตร / วันที่
-                rows = ocr_sheet.process_pdf(pdf_path, list_path, OCR_ENGINE, header)
+                pages = []   # รูปแต่ละหน้า ให้หน้าต่างตรวจแสดงใบพร้อมไฮไลต์แถว
+                rows = ocr_sheet.process_pdf(pdf_path, list_path, OCR_ENGINE, header, pages)
             seconds = round(time.time() - started, 1)
             log(f"OCR {course_code} จาก {self.client_address[0]}: {len(rows)} แถว {seconds} วินาที")
-            self.send_json(200, {"ok": True, "rows": rows, "header": header[:300], "seconds": seconds})
+            self.send_json(200, {"ok": True, "rows": rows, "header": header[:300], "pages": pages,
+                                 "seconds": seconds})
         except Exception as e:  # noqa: BLE001  ส่งข้อความสั้นกลับ รายละเอียดอยู่ใน log
             log(f"OCR {course_code} ผิดพลาด: {type(e).__name__}: {e}")
             self.send_json(500, {"ok": False, "error": "ocr failed"})

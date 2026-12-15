@@ -71,8 +71,9 @@ def field_ok(answer, row):
         "เลขบัตร": re.sub(r"\D", "", answer["เลขบัตร (เฉลย)"]) == re.sub(r"\D", "", row.get("เลขบัตร (OCR)", "")),
         "ชื่อ": first_ok,
         "สกุล": last_ok,
-        "เช้า": answer["เช้า (เฉลย)"] == row.get("ลายเซ็นเช้า (OCR)", ""),
-        "บ่าย": answer["บ่าย (เฉลย)"] == row.get("ลายเซ็นบ่าย (OCR)", ""),
+        # "ไม่แน่ใจ" = ส่งให้เจ้าหน้าที่ดู ไม่นับว่าผิด (นับแยกใน score_file)
+        "เช้า": answer["เช้า (เฉลย)"] == row.get("ลายเซ็นเช้า (OCR)", "") or row.get("ลายเซ็นเช้า (OCR)") == "ไม่แน่ใจ",
+        "บ่าย": answer["บ่าย (เฉลย)"] == row.get("ลายเซ็นบ่าย (OCR)", "") or row.get("ลายเซ็นบ่าย (OCR)") == "ไม่แน่ใจ",
     }
 
 
@@ -80,6 +81,7 @@ def score_file(answers, rows):
     total = {f: 0 for f in FIELDS}
     wrong = []
     used = set()
+    unsure = 0
     for answer in answers:
         page = answer.get("หน้า", "")
         best, best_score, best_ok = None, -1, None
@@ -94,11 +96,13 @@ def score_file(answers, rows):
             wrong.append((answer, "OCR ไม่เห็นแถวนี้", None))
             continue
         used.add(best)
+        unsure += [rows[best].get("ลายเซ็นเช้า (OCR)"), rows[best].get("ลายเซ็นบ่าย (OCR)")].count("ไม่แน่ใจ")
         for f in FIELDS:
             total[f] += best_ok[f]
         bad = [f for f in FIELDS if not best_ok[f]]
         if bad:
             wrong.append((answer, ", ".join(bad), rows[best]))
+    total["ลายเซ็นไม่แน่ใจ"] = unsure
     return total, wrong
 
 
@@ -121,7 +125,8 @@ def main():
         grand_n += n
         for f in FIELDS:
             grand[f] += total[f]
-        print(f"\n{name}: {n} แถว  " + "  ".join(f"{f} {total[f]}/{n}" for f in FIELDS))
+        print(f"\n{name}: {n} แถว  " + "  ".join(f"{f} {total[f]}/{n}" for f in FIELDS)
+              + f"  (ลายเซ็นไม่แน่ใจ ส่งให้คนดู {total['ลายเซ็นไม่แน่ใจ']} ช่อง)")
         for answer, what, row in wrong:
             got = "" if row is None else f" | OCR: {row.get('เลขบัตร (OCR)', '')} {row.get('ชื่อ (OCR)', '')} {row.get('สกุล (OCR)', '')}"
             print(f"  หน้า {answer.get('หน้า', '')} {answer['ชื่อ (เฉลย)']} {answer['สกุล (เฉลย)']}: ผิด {what}{got}")

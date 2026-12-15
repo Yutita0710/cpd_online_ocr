@@ -13,6 +13,7 @@ OCR ใช้ OpenThai2.2-OCR-Text รันบน CPU ในเครื่อ�
   --list  รายชื่อจากระบบ (ผล Q2) ใช้ช่วยแบ่งชื่อ/สกุลเมื่อใบเขียนรวมช่องเดียว
 """
 import argparse
+import base64
 import csv
 import os
 import re
@@ -20,6 +21,7 @@ import statistics
 import sys
 
 import cv2
+import numpy as np
 
 import sigcheck as sc
 
@@ -30,12 +32,21 @@ from runtime.line_engine import LineOCR  # noqa: E402
 
 OUT_COLUMNS = ["ลำดับบนใบ", "หน้า", "เลขบัตร (OCR)", "ชื่อ (OCR)", "สกุล (OCR)",
                "ลายเซ็นเช้า (OCR)", "ลายเซ็นบ่าย (OCR)", "คะแนนลายเซ็นเช้า-บ่ายเหมือนกัน (0-1)",
-               "ความมั่นใจ OCR (0-1)", "หมายเหตุ", "ชื่อ (อ่านซ้ำ)", "สกุล (อ่านซ้ำ)"]
+               "ความมั่นใจ OCR (0-1)", "หมายเหตุ", "ชื่อ (อ่านซ้ำ)", "สกุล (อ่านซ้ำ)",
+               "หมึกเช้า", "หมึกบ่าย", "เลขบัตร (ดิบ)"]
+# "_img" = รูปแถว (JPEG base64) ส่งให้เบราว์เซอร์แสดงในตาราง ไม่เขียนลง CSV และหน้าเว็บไม่ส่งต่อให้ PHP
 
 HEADER_WORDS = ("เช้า", "บ่าย", "ลำดับ", "ชื่อ", "บัตร", "CPA", "ลายมือ", "ลายเซ็น", "ลงชื่อ", "สกุล")
 SIGN_WORDS = ("ลายมือ", "ลงชื่อ", "ลายเซ็น", "เช้า", "บ่าย")
 NOT_NAME_WORDS = ("บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก")
 PREFIXES = ("นางสาว", "น.ส.", "นาย", "นาง", "คุณ")
+# ลายเซ็น: จำนวนจุดหมึกในช่อง (sigcheck.ink) ช่วงนี้ขึ้น "ไม่แน่ใจ" ให้เจ้าหน้าที่ดู
+# ปรับจากเฉลย (score_answers.py) ห้ามเดา
+SIG_UNSURE_LOW = 150    # น้อยกว่านี้ = ไม่มี (ค่าเดิมของ sigcheck.has_signature)
+SIG_UNSURE_HIGH = 400   # มี แต่หมึกน้อยกว่านี้ = ไม่แน่ใจ (เฉลย 4 ไฟล์: จับ "ไม่มี" ที่อ่านเป็น "มี" ได้ 4/7 แลกกับ "มี" จริงขึ้นไม่แน่ใจ 12/386)
+TALL_ROW = 1.7          # แถวสูงกว่าค่ากลาง 1.7 เท่า = อาจมี 2 แถวที่เส้นตารางหาย
+PAGE_IMG_WIDTH = 1400   # รูปทั้งหน้าที่ส่งให้หน้าต่างตรวจ (พิกเซล)
+ROW_IMG_WIDTH = 900     # ความกว้างรูปแถว (พิกเซล)
 CROP_SCALE = 2       # ขยายช่องชื่อก่อนอ่านซ้ำ (ทดสอบแล้ว 2 กับ 3 ได้ผลเท่ากัน)
 ID_SCALES = (2, 3)   # ขนาดที่ลองเมื่ออ่านเลขบัตรซ้ำ
 CROP_PAD = 12        # เผื่อขอบช่อง (พิกเซล) กันตัวอักษรริมช่องหาย
@@ -209,6 +220,47 @@ def build_layout(lines, header, header_bottom, xs):
     return layout
 
 
+def name_groups(lines, layout, y0, y1):
+    """ตำแหน่ง y ของกลุ่มบรรทัดชื่อในช่วง y0-y1 (บรรทัดห่างกันเกิน 25px = คนละกลุ่ม)"""
+    ys_c = sorted(ln["cy"] for ln in lines
+                  if y0 <= ln["cy"] < y1 and layout.col_of(ln["cx"]) in layout.name_cols
+                  and looks_like_name(ln["text"]))
+    groups = []
+    for y in ys_c:
+        if groups and y - groups[-1][-1] < 25:
+            groups[-1].append(y)
+        else:
+            groups.append([y])
+    return [statistics.mean(g) for g in groups]
+
+
+def split_tall_rows(rows, lines, layout):
+    """แถวที่สูงผิดปกติ และมีชื่อ 2 กลุ่ม = เส้นตารางหาย 1 เส้น แบ่งครึ่งระหว่างสองกลุ่ม"""
+    median = statistics.median(b - a for a, b in rows)
+    out = []
+    for a, b in rows:
+        centers = name_groups(lines, layout, a, b)
+        if b - a > median * TALL_ROW and len(centers) >= 2:
+            cut = (centers[0] + centers[1]) / 2
+            out += [(a, cut), (cut, b)]
+        else:
+            out.append((a, b))
+    return out
+
+
+def sig_label(mask):
+    """มี / ไม่มี / ไม่แน่ใจ และจำนวนจุดหมึก"""
+    count = int(np.count_nonzero(mask))
+    kind = sc.has_signature(mask)
+    if kind == "present" and count < SIG_UNSURE_HIGH:
+        return "ไม่แน่ใจ", count
+    if kind == "present":
+        return "มี", count
+    if kind == "line_only":
+        return "ไม่มี", count
+    return "ไม่มี", count
+
+
 def row_bounds(lines, layout, ys):
     """ช่วง y ของแต่ละแถว: ใช้เส้นตารางถ้ามี ไม่งั้นจัดกลุ่มจากบรรทัดชื่อ/เลขบัตร"""
     if len(ys) >= 5:
@@ -216,7 +268,7 @@ def row_bounds(lines, layout, ys):
         rows = [(a, b) for a, b in zip(ys, ys[1:])
                 if (a + b) / 2 > layout.header_bottom - 20 and b - a >= 30]
         if len(rows) >= 2:
-            return rows
+            return split_tall_rows(rows, lines, layout)
     key_cols = set(layout.name_cols) | {layout.id_col}
     ys_c = sorted(ln["cy"] for ln in lines
                   if ln["cy"] > layout.header_bottom and layout.col_of(ln["cx"]) in key_cols)
@@ -292,13 +344,28 @@ def read_id_again(ocr, gray, layout, y0, y1):
     if crop.size == 0:
         return ""
     # ลองหลายขนาด เลขที่หลักสุดท้ายผ่านในขนาดใดขนาดหนึ่งใช้ได้ (ทดสอบ 1155: แถว 2-48 ผ่านที่ 3 เท่า)
+    # คืนค่า (เลขที่ผ่าน หรือ "", ตัวเลขดิบที่ยาวที่สุด ใช้ช่วยเดาคนในระบบเมื่อเป็นลายมือ)
+    raw = ""
     for scale in ID_SCALES:
         big = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         text = " ".join(ln["text"] for ln in ocr.read(big)["lines"])
         good = [i for i in ids_in(text) if checksum_ok(i)]
         if good:
-            return good[0]
-    return ""
+            return good[0], good[0]
+        if len(digits(text)) > len(raw):
+            raw = digits(text)[:13]
+    return "", raw
+
+
+def row_image(gray, y0, y1):
+    """รูปแถว (ทั้งแถว รวมลายเซ็น) ย่อเหลือ ROW_IMG_WIDTH เป็น JPEG base64"""
+    crop = gray[int(max(0, y0)):int(y1), :]
+    if crop.size == 0:
+        return ""
+    scale = min(1.0, ROW_IMG_WIDTH / crop.shape[1])
+    crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 60])
+    return base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
 
 
 def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
@@ -377,8 +444,10 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
                      for i in ids_in(ln["text"])]
         good = [i for i in found if checksum_ok(i)]
         id_no = (good or found or [""])[0]
+        raw_id = ""
         if not checksum_ok_safe(id_no) and layout.id_col >= 0:
-            id_no = read_id_again(ocr, gray, layout, y0, y1) or id_no
+            again, raw_id = read_id_again(ocr, gray, layout, y0, y1)
+            id_no = again or id_no
         if not id_no and id_lines:
             id_no = digits(" ".join(ln["text"] for ln in id_lines))  # เลขไม่ครบ 13 หลัก ให้ template จับ
 
@@ -388,6 +457,8 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
             note = "ใบระบุ ไม่นับชั่วโมง"
         elif "ยกเลิก" in row_text:
             note = "ใบระบุ ยกเลิก (ไม่นับชั่วโมง)"
+        elif len(name_groups(in_row, layout, y0, y1)) >= 2:
+            note = "อาจรวม 2 แถว"  # ช่องชื่อมีชื่อ 2 กลุ่ม (เส้นตารางหาย)
 
         def cell(col):
             x0 = int(max(0, layout.bounds[col]))
@@ -395,16 +466,18 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
             return gray[int(y0):int(y1), x0:x1]
 
         mask_am, mask_pm = sc.ink(cell(layout.am)), sc.ink(cell(layout.pm))
-        sig_am, sig_pm = sc.has_signature(mask_am), sc.has_signature(mask_pm)
-        score = sc.combo(mask_am, mask_pm) if sig_am == sig_pm == "present" else None
+        (sig_am, ink_am), (sig_pm, ink_pm) = sig_label(mask_am), sig_label(mask_pm)
+        score = sc.combo(mask_am, mask_pm) if sig_am != "ไม่มี" and sig_pm != "ไม่มี" else None
 
-        if not (first or id_no) and sig_am != "present" and sig_pm != "present":
+        if not (first or id_no) and sig_am == "ไม่มี" and sig_pm == "ไม่มี":
             continue  # แถวว่าง
         confs = [ln["conf"] for ln in name_lines + id_lines]
         out.append({
             "หน้า": pno, "เลขบัตร (OCR)": id_no, "ชื่อ (OCR)": first, "สกุล (OCR)": last, "ชื่อ (อ่านซ้ำ)": first2, "สกุล (อ่านซ้ำ)": last2,
-            "ลายเซ็นเช้า (OCR)": "มี" if sig_am == "present" else "ไม่มี",
-            "ลายเซ็นบ่าย (OCR)": "มี" if sig_pm == "present" else "ไม่มี",
+            "ลายเซ็นเช้า (OCR)": sig_am, "ลายเซ็นบ่าย (OCR)": sig_pm, "หมึกเช้า": ink_am, "หมึกบ่าย": ink_pm,
+            "เลขบัตร (ดิบ)": "" if checksum_ok_safe(id_no) else (raw_id or digits(id_no)), "_img": row_image(gray, y0, y1),
+            # ตำแหน่งแถวบนหน้า (สัดส่วน 0-1 ของความสูงหน้า) ใช้ไฮไลต์แถวบนรูปหน้าในเบราว์เซอร์
+            "_y0": round(max(0, y0) / page_h, 4), "_y1": round(min(page_h, y1) / page_h, 4),
             "คะแนนลายเซ็นเช้า-บ่ายเหมือนกัน (0-1)": "" if score is None else round(score, 3),
             "ความมั่นใจ OCR (0-1)": round(min(confs), 3) if confs else "",
             "หมายเหตุ": note,
@@ -425,14 +498,25 @@ def header_bottom_of_list(lines, page_h):
     return min(ys) if ys else 0
 
 
-def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None):
+def page_image(gray):
+    """รูปทั้งหน้า ย่อให้กว้าง PAGE_IMG_WIDTH เป็น JPEG base64 (แสดงในหน้าต่างตรวจ ไม่เก็บที่ server)"""
+    scale = min(1.0, PAGE_IMG_WIDTH / gray.shape[1])
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 70])
+    return base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
+
+
+def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=None):
     """OCR ทั้งไฟล์ คืนค่า list ของ dict ตามคอลัมน์ OUT_COLUMNS (ใช้ทั้งจาก command line และ ocr_api.py)
-    header_out: ถ้าส่ง list มา จะเติมบรรทัดหัวกระดาษ (ชื่อหลักสูตร หน่วยงาน วันที่) ให้"""
+    header_out: ถ้าส่ง list มา จะเติมบรรทัดหัวกระดาษ (ชื่อหลักสูตร หน่วยงาน วันที่) ให้
+    pages_out: ถ้าส่ง list มา จะเติมรูปแต่ละหน้า (JPEG base64) ให้"""
     if ocr is None:
         ocr = load_ocr()
     splitter = NameSplitter(list_csv)
     rows, layout = [], None
     for pno, gray in enumerate(sc.render(pdf_path), 1):
+        if pages_out is not None:
+            pages_out.append(page_image(gray))
         page_rows, layout = read_page(ocr, gray, pno, layout, splitter, header_out)
         rows += page_rows
     for i, row in enumerate(rows, 1):
@@ -449,7 +533,7 @@ def main():
 
     rows = process_pdf(args.pdf, args.list)
     with open(args.out_csv, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=OUT_COLUMNS)
+        writer = csv.DictWriter(f, fieldnames=OUT_COLUMNS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
     print("saved", args.out_csv, len(rows), "rows")
