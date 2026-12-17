@@ -15,10 +15,12 @@ OCR ใช้ OpenThai2.2-OCR-Text รันบน CPU ในเครื่อ�
 import argparse
 import base64
 import csv
+import json
 import os
 import re
 import statistics
 import sys
+import urllib.request
 
 import cv2
 import numpy as np
@@ -33,13 +35,14 @@ from runtime.line_engine import LineOCR  # noqa: E402
 OUT_COLUMNS = ["ลำดับบนใบ", "หน้า", "เลขบัตร (OCR)", "ชื่อ (OCR)", "สกุล (OCR)",
                "ลายเซ็นเช้า (OCR)", "ลายเซ็นบ่าย (OCR)", "คะแนนลายเซ็นเช้า-บ่ายเหมือนกัน (0-1)",
                "ความมั่นใจ OCR (0-1)", "หมายเหตุ", "ชื่อ (อ่านซ้ำ)", "สกุล (อ่านซ้ำ)",
-               "หมึกเช้า", "หมึกบ่าย", "เลขบัตร (ดิบ)"]
+               "หมึกเช้า", "หมึกบ่าย", "เลขบัตร (ดิบ)", "ลายเซ็นรายวัน", "เลข CPA (OCR)"]
+# ลายเซ็นรายวัน = ใบหลายวัน: "23 พ.ย. 69 09.00-12.15=มี@2;23 พ.ย. 69 13.15-16.30=มี@2;..." (ป้าย=ผล@หน้า)
 # "_img" = รูปแถว (JPEG base64) ส่งให้เบราว์เซอร์แสดงในตาราง ไม่เขียนลง CSV และหน้าเว็บไม่ส่งต่อให้ PHP
 
 HEADER_WORDS = ("เช้า", "บ่าย", "ลำดับ", "ชื่อ", "บัตร", "CPA", "ลายมือ", "ลายเซ็น", "ลงชื่อ", "สกุล")
 SIGN_WORDS = ("ลายมือ", "ลงชื่อ", "ลายเซ็น", "เช้า", "บ่าย")
-NOT_NAME_WORDS = ("บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก")
-PREFIXES = ("นางสาว", "น.ส.", "นาย", "นาง", "คุณ")
+NOT_NAME_WORDS = ("สำนัก", "บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก")
+PREFIXES = ("ผศ.ดร.", "รศ.ดร.", "ศ.ดร.", "ผศ.", "รศ.", "ดร.", "นางสาว", "น.ส.", "นาย", "นาง", "คุณ")
 # ลายเซ็น: จำนวนจุดหมึกในช่อง (sigcheck.ink) ช่วงนี้ขึ้น "ไม่แน่ใจ" ให้เจ้าหน้าที่ดู
 # ปรับจากเฉลย (score_answers.py) ห้ามเดา
 SIG_UNSURE_LOW = 150    # น้อยกว่านี้ = ไม่มี (ค่าเดิมของ sigcheck.has_signature)
@@ -59,8 +62,24 @@ def center(box):
     return sum(p[0] for p in box) / len(box), sum(p[1] for p in box) / len(box)
 
 
+THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+
+
+def thai_to_arabic(text):
+    """เลขไทย -> เลขอารบิก (ใบบางหน่วยงานพิมพ์เลขบัตรและวันที่เป็นเลขไทย)"""
+    return text.translate(THAI_DIGITS)
+
+
+def box_size(box):
+    """(กว้าง, สูง) ของกรอบข้อความ"""
+    if len(box) == 4 and not hasattr(box[0], "__len__"):
+        return box[2] - box[0], box[3] - box[1]
+    xs, ys = [p[0] for p in box], [p[1] for p in box]
+    return max(xs) - min(xs), max(ys) - min(ys)
+
+
 def digits(text):
-    return re.sub(r"\D", "", text)
+    return re.sub(r"\D", "", thai_to_arabic(text))
 
 
 def ids_in(text):
@@ -136,9 +155,17 @@ class NameSplitter:
 class Layout:
     """ขอบคอลัมน์ (x) และหน้าที่ของแต่ละคอลัมน์"""
 
-    def __init__(self, bounds, am, pm, id_col, name_cols, header_bottom):
+    def __init__(self, bounds, am, pm, id_col, name_cols, header_bottom, slots=None, nohours=-1, cpa_col=-1):
+        self.cpa_col = cpa_col  # คอลัมน์เลขทะเบียนผู้สอบบัญชี (CPA) -1 = ไม่มี
+        self.nohours = nohours  # คอลัมน์ "กรณีไม่เก็บชั่วโมง โปรดลงนาม" (-1 = ไม่มี)
         self.bounds, self.am, self.pm = bounds, am, pm
         self.id_col, self.name_cols, self.header_bottom = id_col, name_cols, header_bottom
+        # ใบหลายวัน: [(คอลัมน์, ป้าย "23 พ.ย. 69 09.00-12.15")] เรียงซ้ายไปขวา (ใบเช้า/บ่ายธรรมดา = ว่าง)
+        self.slots = slots or []
+
+    def sign_cols(self):
+        """คอลัมน์ลายเซ็นทั้งหมด (ไม่นับเป็นชื่อ/เลขบัตร)"""
+        return {self.am, self.pm, self.nohours} | {c for c, _ in self.slots}
 
     def col_of(self, x):
         for i in range(len(self.bounds) - 1):
@@ -147,22 +174,91 @@ class Layout:
         return -1
 
 
+DAY_HEAD = re.compile(r"^วันที่\s*(\d{1,2})\s*([^\s\d]+)\s*(\d{2,4})?")
+TIME_RANGE = re.compile(r"(\d{1,2})\s*[.:]\s*(\d{2})\s*[-\u2013]+\s*(\d{1,2})\s*[.:]\s*(\d{2})")
+
+
+def is_day_head(ln):
+    """หัวคอลัมน์แบบ "วันที่ 23 พ.ย. 69" (ขึ้นต้นด้วยคำว่า วันที่ ไม่ใช่ "ระหว่างวันที่ ...")"""
+    return len(ln["text"]) <= MAX_HEADER_LEN + 15 and DAY_HEAD.match(ln["text"]) is not None
+
+
+def slot_label(text):
+    """ข้อความหัวคอลัมน์ -> "23 พ.ย. 69 09.00-12.15" (ไม่มีเวลาก็ได้) หรือ "" ถ้าไม่ใช่หัวรายวัน"""
+    m = DAY_HEAD.match(text.strip())
+    if not m:
+        return ""
+    label = " ".join(part for part in (m.group(1), m.group(2), m.group(3)) if part)
+    t = TIME_RANGE.search(text)
+    if t:
+        label += " %s.%s-%s.%s" % (t.group(1).zfill(2), t.group(2), t.group(3).zfill(2), t.group(4))
+    return label
+
+
+# ใบแบบ "ใบลงทะเบียน รอบที่ N (เวลา ...)": 1 หน้า = 1 รอบ มีช่อง "เซ็นชื่อลงทะเบียน" ช่องเดียว
+# และช่อง "กรณีไม่เก็บชั่วโมง โปรดลงนาม" (คนที่ลงนามช่องนี้ = ไม่ขอนับชั่วโมง)
+REG_HEAD = re.compile(r"(เซ็น|ลงชื่อ|ลายเซ็น|ลายมือชื่อ)(ชื่อ)?ลงทะเบียน")
+ROUND_TITLE = re.compile(r"รอบที่\s*(\d+)")
+
+
+def is_reg_head(ln):
+    return REG_HEAD.search(ln["text"].replace(" ", "")) is not None
+
+
+def round_label(lines):
+    """ชื่อรอบจากหัวกระดาษ "ใบลงทะเบียน รอบที่ 1 (...)" -> "รอบที่ 1" (ไม่พบ = "ลงทะเบียน")"""
+    for ln in sorted(lines, key=lambda x: x["cy"]):
+        m = ROUND_TITLE.search(ln["text"])
+        if m and "ลงทะเบียน" in ln["text"]:
+            return "รอบที่ " + m.group(1)
+    return "ลงทะเบียน"
+
+
+def name_slots(slots):
+    """ป้ายช่องลายเซ็นให้เหมือนกันทุกหน้า
+    วันเดียวกัน 2 ช่อง = "23 พ.ย. 69 เช้า" / "บ่าย" (เวลาที่ OCR อ่านต่างกันได้ จึงไม่ใช้เป็นป้าย)
+    วันเดียวกันมากกว่า 2 ช่อง = "ช่วงที่ N", คนละวัน = วันที่อย่างเดียว"""
+    dates = [re.sub(r"\s+\d{1,2}\.\d{2}-\d{1,2}\.\d{2}$", "", label) for _, label in slots]
+    out = []
+    for i, ((col, _), date) in enumerate(zip(slots, dates)):
+        same = [k for k, d in enumerate(dates) if d == date]
+        if len(same) == 1:
+            out.append((col, date))
+        elif len(same) == 2:
+            out.append((col, date + (" เช้า" if i == same[0] else " บ่าย")))
+        else:
+            out.append((col, "%s ช่วงที่ %d" % (date, same.index(i) + 1)))
+    return out
+
+
 def find_header(lines, page_h):
     kw = [ln for ln in lines
           if len(ln["text"]) <= MAX_HEADER_LEN and ln["cy"] < page_h * 0.5
           and any(w in ln["text"] for w in HEADER_WORDS)]
-    if not any(any(w in ln["text"] for w in ("เช้า", "บ่าย")) for ln in kw):
+    days = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_day_head(ln)]
+    regs = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_reg_head(ln)]
+    if not any(any(w in ln["text"] for w in ("เช้า", "บ่าย")) for ln in kw) and len(days) < 2 and not regs:
         return None, None
-    # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย
+    # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย (หรือ วันที่ ... ในใบหลายวัน)
     sign_y = [ln["cy"] for ln in kw if any(w in ln["text"] for w in ("เช้า", "บ่าย"))]
+    if not sign_y and regs:
+        sign_y = [ln["cy"] for ln in regs]
+    if not sign_y:
+        # ใบหลายวัน: หัวคอลัมน์ 2 บรรทัด (วันที่ / เวลา) ใช้ถึงบรรทัดเวลา
+        first_day = min(ln["cy"] for ln in days)
+        sign_y = [ln["cy"] for ln in days] + [ln["cy"] for ln in lines
+                                              if TIME_RANGE.search(ln["text"]) and first_day <= ln["cy"] <= first_day + 150]
     top, bottom = min(sign_y) - 90, max(sign_y) + 45
     header = [ln for ln in lines if top <= ln["cy"] <= bottom and len(ln["text"]) <= MAX_HEADER_LEN]
     return header, bottom
 
 
-def build_layout(lines, header, header_bottom, xs):
+def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round="ลงทะเบียน"):
     if len(xs) >= 5:
         bounds = list(xs)
+    elif prev_bounds is not None and len(prev_bounds) >= 6:
+        # หน้านี้หาเส้นตารางไม่เจอ (เช่น ตารางสั้น เส้นจาง) ใช้ขอบคอลัมน์ของหน้าก่อน (ใบชุดเดียวกัน ขนาดเท่ากัน)
+        bounds = list(prev_bounds)
     else:
         # ไม่มีเส้นตาราง: แบ่งคอลัมน์ที่กึ่งกลางระหว่างข้อความหัวตาราง
         anchors = sorted({round(ln["cx"] / 40) * 40 for ln in header})
@@ -174,12 +270,40 @@ def build_layout(lines, header, header_bottom, xs):
     for ln in header:
         c = layout.col_of(ln["cx"])
         head_text[c] = head_text.get(c, "") + " " + ln["text"]
-    for c, t in head_text.items():
-        if "เช้า" in t and layout.am < 0:
-            layout.am = c
-        if "บ่าย" in t and layout.pm < 0:
-            layout.pm = c
-    if layout.am < 0 or layout.pm < 0 or layout.am == layout.pm:
+    # ใบหลายวัน: คอลัมน์ที่หัวเป็น "วันที่ ..." ทุกคอลัมน์คือช่องลายเซ็น (วันละ 1 ช่อง หรือ เช้า/บ่ายต่อวัน)
+    day_cols = {}
+    for ln in header:
+        if is_day_head(ln):
+            day_cols.setdefault(layout.col_of(ln["cx"]), []).append(ln)
+    if len(day_cols) >= 2:
+        for c in sorted(day_cols):
+            if c < 0:
+                continue
+            # รวมบรรทัดวันที่ + บรรทัดเวลาของคอลัมน์เดียวกัน
+            col_text = " ".join(ln["text"] for ln in sorted((x for x in header if layout.col_of(x["cx"]) == c),
+                                                            key=lambda x: x["cy"]))
+            label = slot_label(col_text)
+            if label:
+                layout.slots.append((c, label))
+        layout.slots = name_slots(layout.slots)
+    reg_cols = [c for c, t in head_text.items() if c >= 0 and REG_HEAD.search(t.replace(" ", ""))]
+    if len(layout.slots) < 2 and reg_cols:
+        # ใบแบบรอบลงทะเบียน: ช่องเซ็นช่องเดียวต่อหน้า ป้ายช่อง = รอบที่ N
+        layout.slots = [(reg_cols[0], title_round)]
+        layout.am = layout.pm = reg_cols[0]
+        for c, t in head_text.items():
+            if c >= 0 and "ไม่เก็บ" in t.replace(" ", ""):
+                layout.nohours = c
+    elif len(layout.slots) >= 2:
+        layout.am, layout.pm = layout.slots[0][0], layout.slots[1][0]
+    else:
+        layout.slots = []
+        for c, t in head_text.items():
+            if "เช้า" in t and layout.am < 0:
+                layout.am = c
+            if "บ่าย" in t and layout.pm < 0:
+                layout.pm = c
+    if layout.am < 0 or layout.pm < 0 or (layout.am == layout.pm and not layout.slots):
         return None
 
     body = [ln for ln in lines if ln["cy"] > header_bottom]
@@ -188,7 +312,7 @@ def build_layout(lines, header, header_bottom, xs):
     name_score = [0] * n_cols
     for ln in body:
         c = layout.col_of(ln["cx"])
-        if c < 0 or c in (layout.am, layout.pm):
+        if c < 0 or c in layout.sign_cols():
             continue
         if ids_in(ln["text"]):
             id_score[c] += 1
@@ -200,9 +324,15 @@ def build_layout(lines, header, header_bottom, xs):
     if max(id_score) >= 1:
         layout.id_col = id_score.index(max(id_score))
 
+    # คอลัมน์เลขทะเบียนผู้สอบบัญชี: หัวมีคำว่า ใบอนุญาต / ผู้สอบบัญชี / CPA / ทะเบียน (ไม่ใช่คอลัมน์เลขบัตรหรือผู้ทำบัญชี)
+    for c, t in head_text.items():
+        h = t.replace(" ", "")
+        if (0 <= c < n_cols and c not in layout.sign_cols() and c != layout.id_col
+                and re.search(r"ใบอนุญาต|ผู้สอบ|CPA|ทะเบียน", h) and not re.search(r"บัตร|ประชาชน|ผู้ทำบัญชี", h)):
+            layout.cpa_col = c
     labelled = [c for c, t in head_text.items()
                 if ("ชื่อ" in t or "สกุล" in t) and not any(w in t for w in SIGN_WORDS)
-                and 0 <= c < n_cols]
+                and 0 <= c < n_cols and c not in layout.sign_cols() and c != layout.cpa_col]
     if not labelled and max(name_score) > 0:
         labelled = [name_score.index(max(name_score))]
     if labelled:
@@ -212,7 +342,7 @@ def build_layout(lines, header, header_bottom, xs):
         for c in sorted(labelled):
             for step in (-1, 1):
                 k = c + step
-                while 0 <= k < n_cols and k not in head_text and k not in (layout.am, layout.pm) \
+                while 0 <= k < n_cols and k not in head_text and k not in layout.sign_cols() \
                         and name_score[k] >= 0.3 * rows_seen:
                     cols.add(k)
                     k += step
@@ -248,6 +378,56 @@ def split_tall_rows(rows, lines, layout):
     return out
 
 
+# ---------------- ให้ AI (vision) ช่วยดูลายเซ็นที่ OCR ไม่แน่ใจ ----------------
+# ปิดไว้ตามค่าตั้งต้น เปิดด้วยตัวแปรสภาพแวดล้อม OCR_LLM_URL (เช่น http://127.0.0.1:11435)
+# ใช้โมเดลที่รันในเครื่องเท่านั้น ส่งเฉพาะรูปช่องลายเซ็น (ไม่มีเลขบัตรในรูป)
+LLM_URL = os.environ.get("OCR_LLM_URL", "").rstrip("/")
+LLM_MODEL = os.environ.get("OCR_LLM_MODEL", "qwen4:35b-a3b-q4_K_M")
+LLM_PROMPT = ("รูปนี้คือช่องลงลายมือชื่อ 1 ช่องในใบลงทะเบียนภาษาไทย. "
+              "ถ้ามีลายมือเขียนชื่อหรือลายเซ็น (ตัวอักษรหรือเส้นหมึกเขียนด้วยมือ ยาวกว่าขีดสั้น ๆ) ให้ signed=true. "
+              "ถ้าช่องว่าง หรือมีแค่ขีดสั้น ๆ ขีดกลาง (-) หรือเส้นตาราง ให้ signed=false. "
+              'ตอบ JSON เท่านั้น: {"signed": true|false, "reason": "สั้น ๆ"}')
+_llm_failed = False
+
+
+def llm_signed(cell_img):
+    """AI ดูรูปช่องลายเซ็น: True = มี, False = ไม่มี, None = ถามไม่ได้ (ปิดไว้ / ต่อไม่ติด / ตอบผิดรูปแบบ)"""
+    global _llm_failed
+    if not LLM_URL or _llm_failed or cell_img.size == 0:
+        return None
+    ok, buf = cv2.imencode(".png", cell_img)
+    if not ok:
+        return None
+    body = {"model": LLM_MODEL, "stream": False, "think": False, "format": "json",
+            "options": {"temperature": 0},
+            "messages": [{"role": "user", "content": LLM_PROMPT,
+                          "images": [base64.b64encode(buf.tobytes()).decode("ascii")]}]}
+    request = urllib.request.Request(LLM_URL + "/api/chat", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            answer = json.loads(json.loads(response.read())["message"]["content"])
+    except (OSError, ValueError, KeyError):
+        _llm_failed = True  # ต่อไม่ติดครั้งเดียว ข้ามไปทั้งไฟล์ ไม่ให้ OCR ช้าลง
+        print("AI ช่วยตรวจลายเซ็นไม่ได้ (ต่อ %s ไม่ติด) ใช้ผล OCR อย่างเดียว" % LLM_URL)
+        return None
+    return answer["signed"] if isinstance(answer.get("signed"), bool) else None
+
+
+def ai_refine(label, cell_img):
+    """ผลลายเซ็นของ OCR + ความเห็น AI
+    OCR "มี" = ไม่ถาม | "ไม่แน่ใจ": AI ตอบมี = มี, ตอบไม่มี = ไม่มี
+    OCR "ไม่มี": AI ตอบไม่มี = ไม่มี, ตอบมี = ไม่แน่ใจ (ขัดกัน ให้เจ้าหน้าที่ดู ไม่ให้ AI ตัดสินเอง)"""
+    if label == "มี":
+        return label
+    answer = llm_signed(cell_img)
+    if answer is None:
+        return label
+    if label == "ไม่แน่ใจ":
+        return "มี" if answer else "ไม่มี"
+    return "ไม่แน่ใจ" if answer else "ไม่มี"
+
+
 def sig_label(mask):
     """มี / ไม่มี / ไม่แน่ใจ และจำนวนจุดหมึก"""
     count = int(np.count_nonzero(mask))
@@ -268,7 +448,8 @@ def row_bounds(lines, layout, ys):
         rows = [(a, b) for a, b in zip(ys, ys[1:])
                 if (a + b) / 2 > layout.header_bottom - 20 and b - a >= 30]
         if len(rows) >= 2:
-            return split_tall_rows(rows, lines, layout)
+            rows = split_tall_rows(rows, lines, layout)
+            return rows + rows_below(rows, lines, layout)
     key_cols = set(layout.name_cols) | {layout.id_col}
     ys_c = sorted(ln["cy"] for ln in lines
                   if ln["cy"] > layout.header_bottom and layout.col_of(ln["cx"]) in key_cols)
@@ -285,6 +466,23 @@ def row_bounds(lines, layout, ys):
     return [(c - gap / 2, c + gap / 2) for c in centers]
 
 
+def rows_below(rows, lines, layout):
+    """เส้นตารางล่างบางหน้าจางจนหาไม่เจอ: แถวที่อยู่ใต้เส้นสุดท้ายหาจากบรรทัดชื่อ/เลขบัตรแทน"""
+    last = rows[-1][1]
+    key_cols = set(layout.name_cols) | {layout.id_col}
+    ys_c = sorted(ln["cy"] for ln in lines if ln["cy"] > last + 10 and layout.col_of(ln["cx"]) in key_cols)
+    if not ys_c:
+        return []
+    groups = [[ys_c[0]]]
+    for y in ys_c[1:]:
+        if y - groups[-1][-1] < 25:
+            groups[-1].append(y)
+        else:
+            groups.append([y])
+    gap = statistics.median(b - a for a, b in rows)
+    return [(statistics.mean(g) - gap / 2, statistics.mean(g) + gap / 2) for g in groups]
+
+
 def mask_ids(text):
     """ปิดเลข 13 หลัก (เลขบัตรประชาชน) ในข้อความหัวกระดาษ"""
     # รูปแบบเลขบัตร 1-4-5-2-1 (มีหรือไม่มีขีด/ช่องว่าง) ไม่โดนรหัสหลักสูตร 2-2-3-4-2
@@ -298,6 +496,17 @@ def keep_header(header_out, lines, bottom):
     for ln in sorted(lines, key=lambda ln: (ln["cy"], ln["cx"])):
         text = mask_ids(ln["text"])
         if ln["cy"] < bottom and text not in header_out:
+            header_out.append(text)
+
+
+def keep_footer(header_out, lines, top):
+    """เก็บบรรทัดใต้ตาราง (ต่ำกว่า top) เช่น ชื่อบริษัทที่พิมพ์ไว้ท้ายใบลงชื่อ
+    ส่งรวมไปกับหัวกระดาษ ใช้เทียบชื่อหน่วยงาน"""
+    if header_out is None:
+        return
+    for ln in sorted(lines, key=lambda ln: (ln["cy"], ln["cx"])):
+        text = mask_ids(ln["text"])
+        if ln["cy"] > top and text not in header_out:
             header_out.append(text)
 
 
@@ -348,7 +557,7 @@ def read_id_again(ocr, gray, layout, y0, y1):
     raw = ""
     for scale in ID_SCALES:
         big = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        text = " ".join(ln["text"] for ln in ocr.read(big)["lines"])
+        text = thai_to_arabic(" ".join(ln["text"] for ln in ocr.read(big)["lines"]))
         good = [i for i in ids_in(text) if checksum_ok(i)]
         if good:
             return good[0], good[0]
@@ -368,14 +577,160 @@ def row_image(gray, y0, y1):
     return base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
 
 
-def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
-    page_h = gray.shape[0]
+def lines_of(result):
+    """ผล OCR ของ ocr.read -> list ของบรรทัด (เลขไทยแปลงเป็นอารบิกแล้ว)"""
     lines = []
-    for ln in ocr.read(gray)["lines"]:
-        text = ln["text"].strip()
+    for ln in result["lines"]:
+        text = thai_to_arabic(ln["text"].strip())
         if text:
             cx, cy = center(ln["box"])
-            lines.append({"text": text, "conf": float(ln["confidence"]), "cx": cx, "cy": cy})
+            lines.append({"text": text, "conf": float(ln["confidence"]), "cx": cx, "cy": cy,
+                          "w": box_size(ln["box"])[0]})
+    return lines
+
+
+TOP_WORDS = ("ลงทะเบียน", "ลายมือชื่อ", "หลักสูตร", "ระหว่างวันที่", "ลำดับ", "เลขประจำตัว")
+
+
+def keyword_side(lines, page_h):
+    """หัวกระดาษ / หัวตาราง อยู่ครึ่งบน (+1) หรือครึ่งล่าง (-1) ของหน้า, 0 = ไม่พบคำ"""
+    ys = [ln["cy"] for ln in lines if any(w in ln["text"] for w in TOP_WORDS)]
+    if not ys:
+        return 0
+    return 1 if statistics.mean(ys) < page_h / 2 else -1
+
+
+def orient_page(ocr, gray, prev_turn=0):
+    """หมุนหน้าให้ตั้งตรง (ใบหลายวันมักสแกนแนวนอนแล้วหมุนมา)
+    เครื่องอ่านอ่านตัวอักษรที่เอียง/กลับหัวได้อยู่แล้ว แต่ตำแหน่งบรรทัดยังอยู่ในแนวผิด
+    จึงดูแค่ทิศของบรรทัด: บรรทัดส่วนใหญ่ตั้ง = หมุน 90 องศาตามเข็ม
+    แล้วดูว่าหัวกระดาษอยู่ครึ่งบนหรือไม่ ถ้าอยู่ครึ่งล่างให้กลับอีก 180 องศา
+    คืน (gray ที่หมุนแล้ว, ผล OCR, ทิศที่ใช้ 0-3 ตาม np.rot90)"""
+    result = ocr.read(gray)
+    sizes = [box_size(ln["box"]) for ln in result["lines"] if ln["text"].strip()]
+    tall = sum(1 for w, h in sizes if h > w * 1.5)
+    vertical = len(sizes) >= 5 and tall > len(sizes) * 0.5
+    turn = 3 if vertical else 0
+    if turn:
+        gray = np.ascontiguousarray(np.rot90(gray, turn))
+        result = ocr.read(gray)
+    side = keyword_side(lines_of(result), gray.shape[0])
+    if side < 0:
+        turn = (turn + 2) % 4
+        gray = np.ascontiguousarray(np.rot90(gray, 2))
+        result = ocr.read(gray)
+    elif side == 0 and vertical and prev_turn:
+        # หน้าต่อที่ไม่มีหัวกระดาษ: ใช้ทิศเดียวกับหน้าก่อน
+        if prev_turn != turn:
+            gray = np.ascontiguousarray(np.rot90(gray, 2))
+            result = ocr.read(gray)
+            turn = prev_turn
+    return gray, result, turn
+
+def sum_signatures(sigs):
+    """หลายช่อง -> ผลเดียว: มีทุกช่อง = มี, มีช่องที่ไม่มี = ไม่มี, นอกนั้น = ไม่แน่ใจ"""
+    if all(s == "มี" for s in sigs):
+        return "มี"
+    if any(s == "ไม่มี" for s in sigs):
+        return "ไม่มี"
+    return "ไม่แน่ใจ"
+
+
+def person_key(row):
+    """รวมแถวคนเดียวกันข้ามหน้า: เลขบัตรที่หลักสุดท้ายผ่าน = คีย์หลัก ไม่งั้นใช้ชื่อ-สกุล"""
+    id_no = row["เลขบัตร (OCR)"]
+    if checksum_ok_safe(id_no):
+        return "id:" + id_no
+    if row.get("เลข CPA (OCR)"):
+        return "cpa:" + row["เลข CPA (OCR)"]
+    return name_key_of(row)
+
+
+def name_key_of(row):
+    """คีย์จากชื่อ-สกุลอย่างเดียว ("" ถ้าอ่านชื่อไม่ได้)"""
+    name = norm(strip_prefix(row["ชื่อ (OCR)"])) + norm(row["สกุล (OCR)"])
+    return "name:" + name if name else ""
+
+
+def merge_days(rows):
+    """ใบหลายวัน: คนเดียวกันอยู่หลายหน้า (วันละกลุ่มหน้า) รวมเป็น 1 แถวต่อคน
+    ช่องลายเซ็นรายวันรวมทุกวัน, ลายเซ็นเช้า/บ่ายของแถว = ผลรวมทุกช่อง
+    ใบเช้า/บ่ายธรรมดา (ไม่มีช่องรายวัน) ไม่ผ่านฟังก์ชันนี้"""
+    groups, order, name_index = {}, [], {}
+    for row in rows:  # รอบแรก: แถวที่เลขบัตรผ่าน
+        key = person_key(row)
+        if key.startswith("id:"):
+            name_key = name_key_of(row)
+            # ชื่อเดียวกัน เลขบัตรต่างกันไม่เกิน 2 หลัก = อ่านเลขผิด (หลักสุดท้ายผ่านโดยบังเอิญ) ถือเป็นคนเดียวกัน
+            same = name_index.get(name_key)
+            if same and same != key and key not in groups and sum(a != b for a, b in zip(same[3:], key[3:])) <= 2:
+                key = same
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+                name_index[name_key] = key
+            groups[key].append(row)
+    cpa_index = {}
+    for row in rows:  # เลข CPA -> กลุ่มที่มีเลขบัตรผ่านแล้ว
+        key = person_key({**row, "เลข CPA (OCR)": ""})
+        if key.startswith("id:") and row.get("เลข CPA (OCR)"):
+            cpa_index.setdefault("cpa:" + row["เลข CPA (OCR)"], key)
+    for row in rows:  # รอบสอง: แถวที่อ่านเลขบัตรไม่ผ่าน ต่อเข้าคนที่เลข CPA หรือชื่อเดียวกัน
+        key = person_key(row)
+        if key.startswith("id:"):
+            continue
+        if not key:
+            key = "row:%d" % id(row)  # ไม่มีทั้งเลขบัตรและชื่อ รวมกับใครไม่ได้
+        if key in cpa_index:
+            key = cpa_index[key]
+        else:
+            by_name_key = name_key_of(row)
+            key = name_index.get(by_name_key, key)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(row)
+    merged = []
+    for key in order:
+        group = groups[key]
+        main = dict(group[0])
+        slots = {}
+        for row in group:
+            for part in row["ลายเซ็นรายวัน"].split(";"):
+                if not part:
+                    continue
+                label, rest = part.rsplit("=", 1)
+                sig, page = rest.rsplit("@", 1)
+                old = slots.get(label)
+                # ซ้ำช่องเดียวกัน: เอาผลที่ดีกว่า (มี > ไม่แน่ใจ > ไม่มี)
+                rank = {"มี": 2, "ไม่แน่ใจ": 1, "ไม่มี": 0}
+                if old is None or rank[sig] > rank[old[0]]:
+                    slots[label] = (sig, page)
+            if not main.get("เลข CPA (OCR)") and row.get("เลข CPA (OCR)"):
+                main["เลข CPA (OCR)"] = row["เลข CPA (OCR)"]
+            if not checksum_ok_safe(main["เลขบัตร (OCR)"]) and checksum_ok_safe(row["เลขบัตร (OCR)"]):
+                main["เลขบัตร (OCR)"] = row["เลขบัตร (OCR)"]
+                main["เลขบัตร (ดิบ)"] = ""
+        ordered = sorted(slots.items(), key=lambda kv: int(kv[1][1]))  # เรียงตามหน้าที่พบ (หน้าเรียงตามวัน)
+        for row in group:
+            if "ไม่นับ" in row["หมายเหตุ"]:
+                main["หมายเหตุ"] = row["หมายเหตุ"]
+        # ตำแหน่งแถวของคนนี้ทุกหน้า [หน้า, y0, y1] ให้หน้าต่างตรวจวาดกรอบสีฟ้าและ ✓ ได้ทุกหน้า (ไม่ส่งไป PHP)
+        main["_pos"] = [[int(row["หน้า"]), row["_y0"], row["_y1"]] for row in group
+                        if isinstance(row.get("_y0"), (int, float)) and isinstance(row.get("_y1"), (int, float))]
+        main["ลายเซ็นรายวัน"] = ";".join("%s=%s@%s" % (label, sig, page) for label, (sig, page) in ordered)
+        main["ลายเซ็นเช้า (OCR)"] = main["ลายเซ็นบ่าย (OCR)"] = sum_signatures([s for s, _ in slots.values()])
+        main["คะแนนลายเซ็นเช้า-บ่ายเหมือนกัน (0-1)"] = ""
+        if len(group) > 1:
+            main["ความมั่นใจ OCR (0-1)"] = min([r["ความมั่นใจ OCR (0-1)"] for r in group
+                                               if r["ความมั่นใจ OCR (0-1)"] != ""] or [""])
+        merged.append(main)
+    return merged
+
+
+def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=None):
+    page_h, page_w = gray.shape[0], gray.shape[1]
+    lines = lines_of(result if result is not None else ocr.read(gray))
     try:
         xs, ys = sc.find_grid(gray)
     except (IndexError, ValueError):  # หน้าที่ไม่มีตาราง เช่น หนังสือยืนยัน
@@ -391,13 +746,16 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
         keep_header(header_out, lines, header_bottom_of_list(lines, page_h))
         return [], None
     if header:
-        layout = build_layout(lines, header, header_bottom, xs)
+        layout = build_layout(lines, header, header_bottom, xs,
+                              layout_prev.bounds if layout_prev is not None and layout_prev.slots else None,
+                              round_label(lines))
     elif layout_prev is not None and not any(w in ln["text"] for ln in lines for w in ("เรียน", "ขอรับรอง")):
         # หน้าต่อไม่มีหัวตาราง แต่อาจมีหัวกระดาษ (ชื่อหลักสูตร สถานที่) ให้ข้ามส่วนนั้น
         title_y = [ln["cy"] for ln in lines if ln["cy"] < page_h * 0.3
                    and any(w in ln["text"] for w in ("หลักสูตร", "อบรม", "วิทยากร", "สถานที่"))]
         layout = Layout(layout_prev.bounds, layout_prev.am, layout_prev.pm, layout_prev.id_col,
-                        layout_prev.name_cols, max(title_y) + 25 if title_y else 0)
+                        layout_prev.name_cols, max(title_y) + 25 if title_y else 0, layout_prev.slots,
+                        layout_prev.nohours, layout_prev.cpa_col)
         if len(xs) >= 5 and len(xs) == len(layout_prev.bounds):
             layout.bounds = list(xs)
     else:
@@ -407,6 +765,8 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
         keep_header(header_out, lines, page_h)  # หนังสือรับรอง มักมีชื่อหลักสูตร / วันที่
         return [], layout_prev
     keep_header(header_out, lines, layout.header_bottom)
+    if ys:
+        keep_footer(header_out, lines, max(ys) + 5)  # ใต้เส้นล่างสุดของตาราง
 
     out = []
     for y0, y1 in row_bounds(lines, layout, ys):
@@ -440,7 +800,7 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
         id_lines = by_col.get(layout.id_col, [])
         found = [i for ln in id_lines for i in ids_in(ln["text"])]
         if not found:  # บางใบใส่เลขบัตรไว้ช่อง "ผู้ทำบัญชี" แทน
-            found = [i for ln in in_row if layout.col_of(ln["cx"]) not in (layout.am, layout.pm)
+            found = [i for ln in in_row if layout.col_of(ln["cx"]) not in layout.sign_cols()
                      for i in ids_in(ln["text"])]
         good = [i for i in found if checksum_ok(i)]
         id_no = (good or found or [""])[0]
@@ -450,6 +810,11 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
             id_no = again or id_no
         if not id_no and id_lines:
             id_no = digits(" ".join(ln["text"] for ln in id_lines))  # เลขไม่ครบ 13 หลัก ให้ template จับ
+
+        cpa_no = ""
+        if layout.cpa_col >= 0:
+            cpa_digits = digits(" ".join(ln["text"] for ln in by_col.get(layout.cpa_col, [])))
+            cpa_no = cpa_digits if 3 <= len(cpa_digits) <= 7 else ""
 
         row_text = "".join(ln["text"] for ln in in_row).replace(" ", "")
         note = ""
@@ -468,6 +833,20 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
         mask_am, mask_pm = sc.ink(cell(layout.am)), sc.ink(cell(layout.pm))
         (sig_am, ink_am), (sig_pm, ink_pm) = sig_label(mask_am), sig_label(mask_pm)
         score = sc.combo(mask_am, mask_pm) if sig_am != "ไม่มี" and sig_pm != "ไม่มี" else None
+        sig_am, sig_pm = ai_refine(sig_am, cell(layout.am)), ai_refine(sig_pm, cell(layout.pm))
+        slot_sigs = []
+        if layout.slots:
+            # ใบหลายวัน: อ่านทุกช่อง ผลรวมเช้า/บ่าย = ครบทุกช่องหรือไม่ (ใช้ตรรกะเดิมฝั่ง PHP)
+            slot_sigs = [(label, ai_refine(sig_label(sc.ink(cell(c)))[0], cell(c))) for c, label in layout.slots]
+            sig_am = sig_pm = sum_signatures([s for _, s in slot_sigs])
+            score = None
+            if len(digits(id_no)) != 13 and (not first or not last or not any(s == "มี" for _, s in slot_sigs)):
+                continue  # แถวหัวข้อกลุ่ม (เช่น "สำนักตรวจสอบ...") หรือแถวว่าง ไม่ใช่คน
+
+        if layout.nohours >= 0:
+            no_hours = ai_refine(sig_label(sc.ink(cell(layout.nohours)))[0], cell(layout.nohours))
+            if no_hours == "มี" and not note:
+                note = "ใบระบุ ไม่นับชั่วโมง (ลงนามช่องไม่เก็บชั่วโมง)"
 
         if not (first or id_no) and sig_am == "ไม่มี" and sig_pm == "ไม่มี":
             continue  # แถวว่าง
@@ -476,6 +855,8 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None):
             "หน้า": pno, "เลขบัตร (OCR)": id_no, "ชื่อ (OCR)": first, "สกุล (OCR)": last, "ชื่อ (อ่านซ้ำ)": first2, "สกุล (อ่านซ้ำ)": last2,
             "ลายเซ็นเช้า (OCR)": sig_am, "ลายเซ็นบ่าย (OCR)": sig_pm, "หมึกเช้า": ink_am, "หมึกบ่าย": ink_pm,
             "เลขบัตร (ดิบ)": "" if checksum_ok_safe(id_no) else (raw_id or digits(id_no)), "_img": row_image(gray, y0, y1),
+            "ลายเซ็นรายวัน": ";".join("%s=%s@%d" % (label, sig, pno) for label, sig in slot_sigs),
+            "เลข CPA (OCR)": cpa_no,
             # ตำแหน่งแถวบนหน้า (สัดส่วน 0-1 ของความสูงหน้า) ใช้ไฮไลต์แถวบนรูปหน้าในเบราว์เซอร์
             "_y0": round(max(0, y0) / page_h, 4), "_y1": round(min(page_h, y1) / page_h, 4),
             "คะแนนลายเซ็นเช้า-บ่ายเหมือนกัน (0-1)": "" if score is None else round(score, 3),
@@ -513,12 +894,15 @@ def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=No
     if ocr is None:
         ocr = load_ocr()
     splitter = NameSplitter(list_csv)
-    rows, layout = [], None
+    rows, layout, turn = [], None, 0
     for pno, gray in enumerate(sc.render(pdf_path), 1):
+        gray, result, turn = orient_page(ocr, gray, turn)
         if pages_out is not None:
             pages_out.append(page_image(gray))
-        page_rows, layout = read_page(ocr, gray, pno, layout, splitter, header_out)
+        page_rows, layout = read_page(ocr, gray, pno, layout, splitter, header_out, result)
         rows += page_rows
+    if any(row.get("ลายเซ็นรายวัน") for row in rows):
+        rows = merge_days(rows)
     for i, row in enumerate(rows, 1):
         row["ลำดับบนใบ"] = i
     return rows
