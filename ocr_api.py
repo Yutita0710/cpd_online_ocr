@@ -95,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def allowed(self):
         origin = (self.headers.get("Origin") or "").rstrip("/")
-        if origin:
+        if origin and len(API_KEY) >= 16:
             # ทางที่ 1: เรียกจากเบราว์เซอร์ ต้องมาจากเว็บที่อนุญาต
             if origin in ALLOWED_ORIGINS:
                 return True
@@ -104,8 +104,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         # ทางที่ 2: เรียกจาก server ต้องมี API key
         if len(API_KEY) < 16:
-            self.send_json(401, {"ok": False, "error": "api key mode disabled"})
-            return False
+            return True  # ไม่ตั้ง OCR_API_KEY = เปิดให้เรียกได้โดยไม่ต้องใช้ key (ชั่วคราว)
         ip = self.client_address[0]
         if ALLOWED_IPS and ip not in ALLOWED_IPS:
             log(f"ปฏิเสธ IP {ip}")
@@ -122,8 +121,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/health":
             self.send_json(404, {"ok": False, "error": "not found"})
             return
-        if self.allowed():
-            self.send_json(200, {"ok": True})
+        # /health เปิดให้ทุกคนดูได้ ไม่ต้องใช้ key (ตอบแค่ ok ไม่มีข้อมูลอื่น)
+        self.send_json(200, {"ok": True})
 
     def do_POST(self):
         if self.path != "/ocr":
@@ -187,7 +186,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global OCR_ENGINE
-    if not ALLOWED_ORIGINS and len(API_KEY) < 16:
+    if False:  # ปิดชั่วคราว: ไม่บังคับตั้ง key หรือ origin
         sys.exit("ต้องตั้ง OCR_ALLOWED_ORIGINS (ทางที่ 1) หรือ OCR_API_KEY อย่างน้อย 16 ตัว (ทางที่ 2) ก่อนเปิด API")
     if API_KEY and len(API_KEY) < 16:
         sys.exit("OCR_API_KEY ต้องยาวอย่างน้อย 16 ตัวอักษร")
