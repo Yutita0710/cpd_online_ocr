@@ -59,6 +59,9 @@ def ink(cell):
     """Binary ink mask of a cell, border lines trimmed."""
     m = 10
     c = cell[m:-m, m:-m]
+    if c.size == 0 or min(c.shape[:2]) < 32:
+        # cell is empty or too small (row cut off at page edge): no ink
+        return np.zeros(c.shape[:2], np.uint8)
     bw = cv2.adaptiveThreshold(c, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
                                cv2.THRESH_BINARY_INV, 31, 12)
     bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))

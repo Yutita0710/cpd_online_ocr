@@ -169,9 +169,15 @@ class Handler(BaseHTTPRequestHandler):
             log(f"OCR {course_code} จาก {self.client_address[0]}: {len(rows)} แถว {seconds} วินาที")
             self.send_json(200, {"ok": True, "rows": rows, "header": header[:300], "pages": pages,
                                  "seconds": seconds})
-        except Exception as e:  # noqa: BLE001  ส่งข้อความสั้นกลับ รายละเอียดอยู่ใน log
+        except ocr_sheet.SheetError as e:
+            log(f"OCR {course_code} file problem: {e}")
+            self.send_json(422, {"ok": False, "error": str(e)})
+        except MemoryError:
+            log(f"OCR {course_code} out of memory")
+            self.send_json(500, {"ok": False, "error": "???????????????????????????? ??????????? OCR ????????????????"})
+        except Exception as e:  # noqa: BLE001  keep the real cause in the log
             log(f"OCR {course_code} ผิดพลาด: {type(e).__name__}: {e}")
-            self.send_json(500, {"ok": False, "error": "ocr failed"})
+            self.send_json(500, {"ok": False, "error": "OCR ??????????????????????? (" + type(e).__name__ + ") ?? log ?????????? OCR"})
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
