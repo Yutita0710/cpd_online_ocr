@@ -173,10 +173,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(422, {"ok": False, "error": str(e)})
         except MemoryError:
             log(f"OCR {course_code} out of memory")
-            self.send_json(500, {"ok": False, "error": "???????????????????????????? ??????????? OCR ????????????????"})
+            self.send_json(500, {"ok": False, "error": "หน่วยความจำของเครื่อง OCR ไม่พอ กรุณาแบ่งไฟล์ให้เล็กลงแล้วลองใหม่"})
         except Exception as e:  # noqa: BLE001  keep the real cause in the log
             log(f"OCR {course_code} ผิดพลาด: {type(e).__name__}: {e}")
-            self.send_json(500, {"ok": False, "error": "OCR ??????????????????????? (" + type(e).__name__ + ") ?? log ?????????? OCR"})
+            self.send_json(500, {"ok": False, "error": "OCR อ่านไฟล์ไม่สำเร็จ (" + type(e).__name__ + ") ดู log ของเครื่อง OCR"})
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
