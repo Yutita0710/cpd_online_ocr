@@ -102,10 +102,16 @@ def drop_lead_number(text):
     return re.sub(r"^[\d\s.)\-]+", "", text.strip())
 
 
+# ชื่อภาษาอังกฤษ 2-4 คำ ตัวอักษรล้วน (ไม่มีเลข จุลภาค หรือ Co., Ltd) เช่น "Ginn Charoenchitrwattana"
+LATIN_NAME = re.compile(r"^[A-Za-z][A-Za-z.\x27-]+(?: [A-Za-z][A-Za-z.\x27-]+){1,3}$")
+
+
 def looks_like_name(text):
     t = drop_lead_number(text)
     if not t or re.search(r"\d", t) or any(w in t for w in NOT_NAME_WORDS):
         return False
+    if LATIN_NAME.match(t):
+        return True  # ใบภาษาอังกฤษ เช่น "Apiracha Watcharapongkitti"
     thai = len(re.findall(r"[\u0E00-\u0E7F]", t))
     return thai >= 3 and thai >= 0.6 * len(t.replace(" ", ""))
 
@@ -577,11 +583,16 @@ def row_image(gray, y0, y1):
     return base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
 
 
+# หัวตารางภาษาอังกฤษ -> คำไทยที่โค้ดส่วนอื่นรู้จัก (แปลงเฉพาะบรรทัดที่เป็นคำนี้คำเดียว)
+ENGLISH_HEADS = {"morning": "เช้า", "afternoon": "บ่าย", "name": "ชื่อ-สกุล", "no.": "ลำดับ", "no": "ลำดับ"}
+
+
 def lines_of(result):
     """ผล OCR ของ ocr.read -> list ของบรรทัด (เลขไทยแปลงเป็นอารบิกแล้ว)"""
     lines = []
     for ln in result["lines"]:
         text = thai_to_arabic(ln["text"].strip())
+        text = ENGLISH_HEADS.get(text.lower(), text)
         if text:
             cx, cy = center(ln["box"])
             lines.append({"text": text, "conf": float(ln["confidence"]), "cx": cx, "cy": cy,
@@ -850,6 +861,8 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
 
         if not (first or id_no) and sig_am == "ไม่มี" and sig_pm == "ไม่มี":
             continue  # แถวว่าง
+        if layout.id_col < 0 and not first:
+            continue  # ใบไม่มีเลขบัตร (เช่น ใบภาษาอังกฤษ) และอ่านชื่อไม่ได้ = ลายเซ็นท้ายใบ ไม่ใช่คน
         confs = [ln["conf"] for ln in name_lines + id_lines]
         out.append({
             "หน้า": pno, "เลขบัตร (OCR)": id_no, "ชื่อ (OCR)": first, "สกุล (OCR)": last, "ชื่อ (อ่านซ้ำ)": first2, "สกุล (อ่านซ้ำ)": last2,

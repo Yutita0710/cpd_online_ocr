@@ -2,7 +2,7 @@
 #
 # build:  docker build -t cpd-ocr .
 # run:    docker run -d --name cpd-ocr -p 127.0.0.1:8765:8765 ^
-#           -e OCR_ALLOWED_ORIGINS=https://dev-eservice.tfac.or.th cpd-ocr
+#           -e OCR_ALLOWED_ORIGINS=https://dev-eservice.tfac.or.th,https://eservice.tfac.or.th cpd-ocr
 #         (-p 127.0.0.1:... = เปิดให้เครื่องนี้เท่านั้น เครื่องอื่นในเครือข่ายเรียกไม่ได้)
 FROM python:3.12-slim
 
