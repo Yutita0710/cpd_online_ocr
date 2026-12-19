@@ -41,7 +41,9 @@ OUT_COLUMNS = ["ลำดับบนใบ", "หน้า", "เลขบั�
 
 HEADER_WORDS = ("เช้า", "บ่าย", "ลำดับ", "ชื่อ", "บัตร", "CPA", "ลายมือ", "ลายเซ็น", "ลงชื่อ", "สกุล")
 SIGN_WORDS = ("ลายมือ", "ลงชื่อ", "ลายเซ็น", "เช้า", "บ่าย")
-NOT_NAME_WORDS = ("สำนัก", "บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก")
+# คำหัวตารางที่ลงมาอยู่ใต้เส้นหัวตาราง (ชื่อ / สกุล แยกสองบรรทัด) ห้ามนับเป็นแถวคน
+HEADER_CELLS = ("สกุล", "นามสกุล", "ชื่อ", "ชื่อสกุล", "ชื่อ-สกุล", "ลำดับ")
+NOT_NAME_WORDS = ("สำนัก", "บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก", "โรงแรม", "ถนน", "ค่าธรรมเนียม", "หน้าที่")
 PREFIXES = ("ผศ.ดร.", "รศ.ดร.", "ศ.ดร.", "ผศ.", "รศ.", "ดร.", "นางสาว", "น.ส.", "นาย", "นาง", "คุณ")
 # ลายเซ็น: จำนวนจุดหมึกในช่อง (sigcheck.ink) ช่วงนี้ขึ้น "ไม่แน่ใจ" ให้เจ้าหน้าที่ดู
 # ปรับจากเฉลย (score_answers.py) ห้ามเดา
@@ -133,6 +135,8 @@ def drop_lead_number(text):
 
 
 # ชื่อภาษาอังกฤษ 2-4 คำ ตัวอักษรล้วน (ไม่มีเลข จุลภาค หรือ Co., Ltd) เช่น "Ginn Charoenchitrwattana"
+# ใบนี้เป็นใบภาษาอังกฤษหรือไม่ (ตั้งใน read_page จากหัวตาราง Morning/Afternoon ใช้ต่อกับหน้าที่ไม่มีหัวตาราง)
+SHEET = {"latin_names": False}
 LATIN_NAME = re.compile(r"^[A-Za-z][A-Za-z.\x27-]+(?: [A-Za-z][A-Za-z.\x27-]+){1,3}$")
 
 
@@ -140,8 +144,8 @@ def looks_like_name(text):
     t = drop_lead_number(text)
     if not t or re.search(r"\d", t) or any(w in t for w in NOT_NAME_WORDS):
         return False
-    if LATIN_NAME.match(t):
-        return True  # ใบภาษาอังกฤษ เช่น "Apiracha Watcharapongkitti"
+    if SHEET["latin_names"] and LATIN_NAME.match(t):
+        return True  # ใบภาษาอังกฤษ เช่น "Apiracha Watcharapongkitti" (เปิดเฉพาะใบที่มีหัวตารางอังกฤษ ไม่งั้นคอลัมน์ "Finance and accounting" ในใบไทยจะถูกนับเป็นชื่อ)
     thai = len(re.findall(r"[\u0E00-\u0E7F]", t))
     return thai >= 3 and thai >= 0.6 * len(t.replace(" ", ""))
 
@@ -533,7 +537,7 @@ def row_bounds(lines, layout, ys):
                 if (a + b) / 2 > layout.header_bottom - 20 and b - a >= 30]
         if len(rows) >= 2:
             rows = split_tall_rows(rows, lines, layout)
-            return rows + rows_below(rows, lines, layout)
+            return rows_above(rows, lines, layout) + rows + rows_below(rows, lines, layout)
     key_cols = set(layout.name_cols) | {layout.id_col}
     ys_c = sorted(ln["cy"] for ln in lines
                   if ln["cy"] > layout.header_bottom and layout.col_of(ln["cx"]) in key_cols)
@@ -548,6 +552,28 @@ def row_bounds(lines, layout, ys):
     centers = [statistics.mean(g) for g in groups]
     gap = statistics.median([b - a for a, b in zip(centers, centers[1:])]) if len(centers) > 1 else 60
     return [(c - gap / 2, c + gap / 2) for c in centers]
+
+
+def rows_above(rows, lines, layout):
+    """เส้นตารางด้านบนจางจนหาไม่เจอ (เช่น ใบสแกนที่เส้นของแถวแรกๆ หาย): แถวที่อยู่เหนือเส้นแรก
+    หาจากบรรทัดชื่อ/เลขบัตรแทน (ไม่งั้นแถวบนสุดทั้งหมดจะหายไปจากผล)"""
+    first = rows[0][0]
+    key_cols = set(layout.name_cols) | {layout.id_col}
+    ys_c = sorted(ln["cy"] for ln in lines
+                  if layout.header_bottom < ln["cy"] < first - 10 and layout.col_of(ln["cx"]) in key_cols)
+    if not ys_c:
+        return []
+    groups = [[ys_c[0]]]
+    for y in ys_c[1:]:
+        if y - groups[-1][-1] < 25:
+            groups[-1].append(y)
+        else:
+            groups.append([y])
+    gap = statistics.median(b - a for a, b in rows)
+    out = [(statistics.mean(g) - gap / 2, statistics.mean(g) + gap / 2) for g in groups]
+    # แถวสุดท้ายที่หาได้ ห้ามล้ำเข้าแถวแรกที่มีเส้น
+    out[-1] = (out[-1][0], min(out[-1][1], first))
+    return out
 
 
 def rows_below(rows, lines, layout):
@@ -580,6 +606,25 @@ def keep_header(header_out, lines, bottom):
     for ln in sorted(lines, key=lambda ln: (ln["cy"], ln["cx"])):
         text = mask_ids(ln["text"])
         if ln["cy"] < bottom and text not in header_out:
+            header_out.append(text)
+
+
+def keep_header_reread(ocr, gray, lines, header_bottom, header_out):
+    """อ่านหัวกระดาษ (ชื่อหลักสูตร วันที่) ซ้ำทั้งก้อนอีกครั้ง ใบสแกนตัวเล็กอ่านรอบแรกผิด เช่น "1ฯ ธันวาดม 2561"
+    การอ่านก้อนเดียวบางครั้งได้ "11 ธันวาคม 256๑" ถูกกว่า ใส่เพิ่มเป็นอีกบรรทัด (ฝั่ง PHP ใช้บรรทัดที่ตรงกับระบบ)"""
+    if header_out is None:
+        return
+    long_lines = [ln for ln in lines if ln["cy"] < header_bottom and len(ln["text"]) > MAX_HEADER_LEN]
+    if not long_lines:
+        return
+    y0 = int(max(0, min(ln["cy"] for ln in long_lines) - 30))
+    y1 = int(min(gray.shape[0], max(ln["cy"] for ln in long_lines) + 30))
+    crop = gray[y0:y1, :]
+    if crop.size == 0:
+        return
+    for ln in ocr.read(crop)["lines"]:
+        text = mask_ids(thai_to_arabic(ln["text"].strip()))
+        if text and text not in header_out:
             header_out.append(text)
 
 
@@ -670,11 +715,12 @@ def lines_of(result):
     lines = []
     for ln in result["lines"]:
         text = thai_to_arabic(ln["text"].strip())
+        is_head = text.lower() in ("morning", "afternoon")
         text = ENGLISH_HEADS.get(text.lower(), text)
         if text:
             cx, cy = center(ln["box"])
             lines.append({"text": text, "conf": float(ln["confidence"]), "cx": cx, "cy": cy,
-                          "w": box_size(ln["box"])[0]})
+                          "w": box_size(ln["box"])[0], "en_head": is_head})
     return lines
 
 
@@ -820,6 +866,8 @@ def merge_days(rows):
 def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=None):
     page_h, page_w = gray.shape[0], gray.shape[1]
     lines = lines_of(result if result is not None else ocr.read(gray))
+    if any(ln.get("en_head") for ln in lines):
+        SHEET["latin_names"] = True  # หัวตาราง Morning / Afternoon = ใบภาษาอังกฤษ (หน้าต่อไปที่ไม่มีหัวตารางใช้ค่านี้ต่อ)
     try:
         xs, ys = sc.find_grid(gray)
     except (IndexError, ValueError):  # หน้าที่ไม่มีตาราง เช่น หนังสือยืนยัน
@@ -854,6 +902,8 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
         keep_header(header_out, lines, page_h)  # หนังสือรับรอง มักมีชื่อหลักสูตร / วันที่
         return [], layout_prev
     keep_header(header_out, lines, layout.header_bottom)
+    if layout_prev is None:
+        keep_header_reread(ocr, gray, lines, layout.header_bottom, header_out)  # หน้าแรกที่มีหัวตาราง
     if ys:
         keep_footer(header_out, lines, max(ys) + 5)  # ใต้เส้นล่างสุดของตาราง
 
@@ -942,6 +992,13 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
                 continue  # แถวว่าง
             if layout.id_col < 0 and not first:
                 continue  # ใบไม่มีเลขบัตร (เช่น ใบภาษาอังกฤษ) และอ่านชื่อไม่ได้ = ลายเซ็นท้ายใบ ไม่ใช่คน
+            if norm(first) in HEADER_CELLS and not last and len(digits(id_no)) < 10:
+                continue  # หัวตารางบรรทัดที่ 2 (เช่น "สกุล" "นามสกุล") ไม่ใช่คน
+            if layout.id_col >= 0 and len(digits(id_no)) < 10:
+                # ใต้ตารางมีข้อความท้ายใบ (ที่อยู่ สถานที่ "พ.ศ. 2543") ที่ถูกนับเป็นแถว: ไม่มีเลขบัตรเลย และ
+                # (ไม่เซ็นทั้งสองช่อง หรืออ่านชื่อไม่ได้) = ไม่ใช่คน
+                if (sig_am == "ไม่มี" and sig_pm == "ไม่มี") or not first:
+                    continue
             confs = [ln["conf"] for ln in name_lines + id_lines]
             out.append({
                 "หน้า": pno, "เลขบัตร (OCR)": id_no, "ชื่อ (OCR)": first, "สกุล (OCR)": last, "ชื่อ (อ่านซ้ำ)": first2, "สกุล (อ่านซ้ำ)": last2,
@@ -1019,6 +1076,7 @@ def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=No
     if ocr is None:
         ocr = load_ocr()
     splitter = NameSplitter(list_csv)
+    SHEET["latin_names"] = False
     rows, layout, turn = [], None, 0
     skipped, last_reason = 0, ""
     check_pdf(pdf_path)
