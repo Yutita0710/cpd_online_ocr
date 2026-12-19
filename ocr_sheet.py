@@ -43,7 +43,15 @@ HEADER_WORDS = ("เช้า", "บ่าย", "ลำดับ", "ชื่อ
 SIGN_WORDS = ("ลายมือ", "ลงชื่อ", "ลายเซ็น", "เช้า", "บ่าย")
 # คำหัวตารางที่ลงมาอยู่ใต้เส้นหัวตาราง (ชื่อ / สกุล แยกสองบรรทัด) ห้ามนับเป็นแถวคน
 HEADER_CELLS = ("สกุล", "นามสกุล", "ชื่อ", "ชื่อสกุล", "ชื่อ-สกุล", "ลำดับ")
-NOT_NAME_WORDS = ("สำนัก", "บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก", "โรงแรม", "ถนน", "ค่าธรรมเนียม", "หน้าที่")
+NOT_NAME_WORDS = (
+    "สำนัก", "บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก", "โรงแรม", "โรงแร่ม", "ถนน",
+    "ค่าธรรมเนียม", "หน้าที่", "ด้วยตนเอง", "ผู้อื่น", "ไม่สามารถ", "สภาวิชาชีพ", "ตามแบบ",
+    "รหัสไปรษ", "นิติบุคคล", "วันที่ยื่น", "ขอรับรอง", "เพลินจิต", "รหัสหน่วยงาน", "เลขที่ผู้รับ",
+)
+FOOTER_STOP_WORDS = (
+    "ด้วยตนเอง", "ไม่สามารถให้ผู้อื่น", "สภาวิชาชีพ", "ตามแบบที่สภา", "รหัสไปรษ",
+    "นิติบุคคลเลขที่", "วันที่ยื่น", "ข้าพเจ้าขอรับรอง", "ผู้มีอำนาจลงนาม",
+)
 PREFIXES = ("ผศ.ดร.", "รศ.ดร.", "ศ.ดร.", "ว่าที่ร.ต.", "ว่าที่ ร.ต.", "ผศ.", "รศ.", "ดร.", "นางสาว", "น.ส.", "นส.", "น.ส", "น.ล.", "นล.", "นาย", "นาง", "คุณ")
 # ลายเซ็น: จำนวนจุดหมึกในช่อง (sigcheck.ink) ช่วงนี้ขึ้น "ไม่แน่ใจ" ให้เจ้าหน้าที่ดู
 # ปรับจากเฉลย (score_answers.py) ห้ามเดา
@@ -768,10 +776,17 @@ def rows_above(rows, lines, layout):
 
 
 def rows_below(rows, lines, layout):
-    """เส้นตารางล่างบางหน้าจางจนหาไม่เจอ: แถวที่อยู่ใต้เส้นสุดท้ายหาจากบรรทัดชื่อ/เลขบัตรแทน"""
+    """เส้นตารางล่างบางหน้าจางจนหาไม่เจอ: แถวที่อยู่ใต้เส้นสุดท้ายหาจากบรรทัดชื่อ/เลขบัตรแทน
+    หยุดก่อนข้อความหมายเหตุ/ท้ายกระดาษ (เช่น 'ไม่สามารถให้ผู้อื่น...', 'รหัสไปรษณีย์') ไม่ให้หลุดมาเป็นแถวเกิน"""
     last = rows[-1][1]
+    footer_ys = [ln["cy"] for ln in lines if ln["cy"] > last and any(w in ln["text"] for w in FOOTER_STOP_WORDS)]
+    stop_y = min(footer_ys) - 5 if footer_ys else None
     key_cols = set(layout.name_cols) | {layout.id_col}
-    ys_c = sorted(ln["cy"] for ln in lines if ln["cy"] > last + 10 and layout.col_of(ln["cx"]) in key_cols)
+    ys_c = sorted(ln["cy"] for ln in lines
+                  if ln["cy"] > last + 10
+                  and (stop_y is None or ln["cy"] < stop_y)
+                  and layout.col_of(ln["cx"]) in key_cols
+                  and not any(w in ln["text"] for w in NOT_NAME_WORDS))
     if not ys_c:
         return []
     groups = [[ys_c[0]]]
@@ -781,7 +796,7 @@ def rows_below(rows, lines, layout):
         else:
             groups.append([y])
     gap = statistics.median(b - a for a, b in rows)
-    return _clamped_group_rows(groups, gap, min_y=last)
+    return _clamped_group_rows(groups, gap, min_y=last, max_y=stop_y)
 
 
 def mask_ids(text):
@@ -1233,8 +1248,11 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
                 # แต่ถ้าอยู่ในกรอบตารางจริงและมีทั้งชื่อ+สกุล (หรือมีเลขบัตรบางส่วน >= 5 หลัก / เลข CPA) ห้ามทิ้งแถว
                 # เพราะคนจริงอาจไม่เซ็นชื่อและ OCR อ่านเลขบัตรได้ไม่ครบ 13 หลัก
                 in_table = (not ys) or (y1 <= max(ys) + 8)
-                looks_like_real_person = in_table and bool((first and last) or cpa_no or len(digits(id_no)) >= 5)
-                handwriting = not first and not first2 and not digits(id_no) and not raw_id and "มี" in (sig_am, sig_pm)
+                is_footer_noise = any(w in row_text for w in FOOTER_STOP_WORDS)
+                looks_like_real_person = in_table and not is_footer_noise and bool((first and last) or cpa_no or len(digits(id_no)) >= 6)
+                handwriting = not first and not first2 and not digits(id_no) and not raw_id and "มี" in (sig_am, sig_pm) and in_table and not is_footer_noise
+                if is_footer_noise:
+                    continue
                 if not handwriting and not looks_like_real_person and ((sig_am == "ไม่มี" and sig_pm == "ไม่มี") or not first):
                     continue
             confs = [ln["conf"] for ln in name_lines + id_lines]
