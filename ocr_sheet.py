@@ -997,7 +997,9 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
             if layout.id_col >= 0 and len(digits(id_no)) < 10:
                 # ใต้ตารางมีข้อความท้ายใบ (ที่อยู่ สถานที่ "พ.ศ. 2543") ที่ถูกนับเป็นแถว: ไม่มีเลขบัตรเลย และ
                 # (ไม่เซ็นทั้งสองช่อง หรืออ่านชื่อไม่ได้) = ไม่ใช่คน
-                if (sig_am == "ไม่มี" and sig_pm == "ไม่มี") or not first:
+                # แต่ช่องชื่อและเลขบัตรว่างทั้งคู่ แต่มีลายเซ็น = ลายมือที่ OCR อ่านไม่ออก เก็บไว้ให้เจ้าหน้าที่จับคู่เอง
+                handwriting = not first and not first2 and not digits(id_no) and not raw_id and "มี" in (sig_am, sig_pm)
+                if not handwriting and ((sig_am == "ไม่มี" and sig_pm == "ไม่มี") or not first):
                     continue
             confs = [ln["conf"] for ln in name_lines + id_lines]
             out.append({
