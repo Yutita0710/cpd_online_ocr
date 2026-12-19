@@ -237,18 +237,42 @@ def name_slots(slots):
     return out
 
 
+def start_hour(text):
+    """ชั่วโมงเริ่มของช่วงเวลา "13.15 - 17.30 น." -> 13 (ไม่มีช่วงเวลา = -1)"""
+    t = TIME_RANGE.search(text)
+    return int(t.group(1)) if t else -1
+
+
+def time_heads(lines, page_h):
+    """หัวคอลัมน์ลายเซ็นที่เขียนเป็นช่วงเวลาแทนคำว่า เช้า/บ่าย เช่น "09.00 - 12.15 น." / "13.15 - 17.30 น."
+    ต้องมีอย่างน้อย 2 ช่องในแถวเดียวกัน (ช่วงเวลาบรรทัดเดียวบนหัวกระดาษไม่นับ)"""
+    cand = sorted((ln for ln in lines
+                   if ln["cy"] < page_h * 0.5 and len(ln["text"]) <= MAX_HEADER_LEN
+                   and TIME_RANGE.search(ln["text"]) and not ln["text"].strip().startswith("วันที่")),
+                  key=lambda ln: ln["cy"])
+    for first in cand:
+        row = [ln for ln in cand if abs(ln["cy"] - first["cy"]) <= 40]
+        if len(row) >= 2:
+            return row
+    return []
+
+
 def find_header(lines, page_h):
     kw = [ln for ln in lines
           if len(ln["text"]) <= MAX_HEADER_LEN and ln["cy"] < page_h * 0.5
           and any(w in ln["text"] for w in HEADER_WORDS)]
     days = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_day_head(ln)]
     regs = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_reg_head(ln)]
-    if not any(any(w in ln["text"] for w in ("เช้า", "บ่าย")) for ln in kw) and len(days) < 2 and not regs:
+    times = time_heads(lines, page_h)
+    if (not any(any(w in ln["text"] for w in ("เช้า", "บ่าย")) for ln in kw) and len(days) < 2 and not regs
+            and not times):
         return None, None
     # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย (หรือ วันที่ ... ในใบหลายวัน)
     sign_y = [ln["cy"] for ln in kw if any(w in ln["text"] for w in ("เช้า", "บ่าย"))]
     if not sign_y and regs:
         sign_y = [ln["cy"] for ln in regs]
+    if not sign_y and times and len(days) < 2:
+        sign_y = [ln["cy"] for ln in times]
     if not sign_y:
         # ใบหลายวัน: หัวคอลัมน์ 2 บรรทัด (วันที่ / เวลา) ใช้ถึงบรรทัดเวลา
         first_day = min(ln["cy"] for ln in days)
@@ -309,6 +333,14 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
                 layout.am = c
             if "บ่าย" in t and layout.pm < 0:
                 layout.pm = c
+        if layout.am < 0 and layout.pm < 0:
+            # หัวคอลัมน์เป็นช่วงเวลา: เริ่มก่อนเที่ยง = เช้า, เริ่มเที่ยงขึ้นไป = บ่าย
+            time_cols = sorted((c, start_hour(t)) for c, t in head_text.items() if c >= 0 and start_hour(t) >= 0)
+            for c, hour in time_cols:
+                if hour < 12 and layout.am < 0:
+                    layout.am = c
+                if hour >= 12 and layout.pm < 0:
+                    layout.pm = c
     if layout.am < 0 or layout.pm < 0 or (layout.am == layout.pm and not layout.slots):
         return None
 
@@ -908,6 +940,32 @@ class SheetError(Exception):
     """Real, user-readable reason why a file cannot be read (shown to staff as is)."""
 
 
+MAX_PAGES = 150          # มากกว่านี้ OCR นานเกินเวลาที่เว็บรอ (ประมาณ 3 วินาทีต่อหน้า)
+MAX_PAGE_POINTS = 5000   # ด้านยาวของหน้า (point) เกินนี้ไม่ใช่กระดาษ A4/A3 ปกติ เปิดแล้วกินหน่วยความจำมาก
+
+
+def check_pdf(pdf_path):
+    """ตรวจไฟล์ก่อน OCR ถ้าเป็นไฟล์แปลก ให้บอกเหตุผลเป็นภาษาไทยแทนการล้มกลางทาง"""
+    try:
+        doc = sc.pymupdf.open(pdf_path)
+    except Exception as exc:  # noqa: BLE001
+        raise SheetError("เปิดไฟล์ PDF ไม่ได้ ไฟล์อาจเสียหรือไม่ใช่ PDF จริง กรุณาตรวจไฟล์แล้วลองใหม่") from exc
+    try:
+        if doc.needs_pass:
+            raise SheetError("ไฟล์ PDF มีรหัสผ่าน กรุณาเอารหัสผ่านออกก่อนนำเข้า")
+        if doc.page_count == 0:
+            raise SheetError("ไฟล์ PDF ไม่มีหน้าให้อ่าน")
+        if doc.page_count > MAX_PAGES:
+            raise SheetError(f"ไฟล์มี {doc.page_count} หน้า มากเกิน {MAX_PAGES} หน้า กรุณาแบ่งไฟล์แล้วนำเข้าทีละส่วน")
+        for page in doc:
+            if max(page.rect.width, page.rect.height) > MAX_PAGE_POINTS:
+                raise SheetError(f"หน้า {page.number + 1} มีขนาดใหญ่ผิดปกติ กรุณาสแกนใหม่เป็นขนาด A4")
+            if page.rect.width < 50 or page.rect.height < 50:
+                raise SheetError(f"หน้า {page.number + 1} มีขนาดเล็กผิดปกติ กรุณาสแกนใหม่เป็นขนาด A4")
+    finally:
+        doc.close()
+
+
 def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=None):
     """OCR ทั้งไฟล์ คืนค่า list ของ dict ตามคอลัมน์ OUT_COLUMNS (ใช้ทั้งจาก command line และ ocr_api.py)
     header_out: ถ้าส่ง list มา จะเติมบรรทัดหัวกระดาษ (ชื่อหลักสูตร หน่วยงาน วันที่) ให้
@@ -917,8 +975,11 @@ def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=No
     splitter = NameSplitter(list_csv)
     rows, layout, turn = [], None, 0
     skipped, last_reason = 0, ""
+    check_pdf(pdf_path)
     try:
         pages_iter = list(enumerate(sc.render(pdf_path), 1))
+    except MemoryError:
+        raise SheetError("ไฟล์ใหญ่เกินกว่าที่เครื่อง OCR จะเปิดได้ กรุณาแบ่งไฟล์ให้เล็กลงแล้วลองใหม่")
     except Exception as exc:  # noqa: BLE001
         raise SheetError("เปิดไฟล์ PDF ไม่ได้ ไฟล์อาจเสียหรือมีรหัสผ่าน กรุณาตรวจไฟล์แล้วลองใหม่") from exc
     if not pages_iter:

@@ -132,18 +132,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > MAX_BODY:
-            self.send_json(413, {"ok": False, "error": "file too large or empty"})
+            self.send_json(413, {"ok": False, "error": "ไฟล์ว่างหรือใหญ่เกิน 30 MB กรุณาแบ่งไฟล์ให้เล็กลง"})
             return
         try:
             data = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError("body is not an object")
             course_code = str(data.get("course_code", ""))
             pdf = base64.b64decode(data.get("pdf_base64", ""), validate=True)
             people = data.get("people") or []
+            if not isinstance(people, list):
+                people = []
         except (ValueError, TypeError):
-            self.send_json(400, {"ok": False, "error": "invalid json"})
+            self.send_json(400, {"ok": False, "error": "ข้อมูลที่ส่งมาไม่ถูกต้อง (ไฟล์อาจส่งมาไม่ครบ) กรุณาลองใหม่"})
             return
-        if not COURSE_CODE.match(course_code) or not pdf.startswith(b"%PDF-"):
-            self.send_json(400, {"ok": False, "error": "invalid course code or pdf"})
+        if not COURSE_CODE.match(course_code):
+            self.send_json(400, {"ok": False, "error": "รหัสหลักสูตรไม่ถูกต้อง"})
+            return
+        if not pdf.startswith(b"%PDF-"):
+            self.send_json(400, {"ok": False, "error": "ไฟล์นี้ไม่ใช่ PDF จริง (อาจเป็นรูปหรือไฟล์อื่นที่เปลี่ยนชื่อเป็น .pdf)"})
             return
 
         work = tempfile.mkdtemp(prefix="cpd_ocr_")
@@ -158,6 +165,8 @@ class Handler(BaseHTTPRequestHandler):
                     writer = csv.writer(f)
                     writer.writerow(["first_name", "last_name"])
                     for person in people:
+                        if not isinstance(person, dict):
+                            continue
                         writer.writerow([str(person.get("first_name", "")), str(person.get("last_name", ""))])
             started = time.time()
             with OCR_LOCK:
