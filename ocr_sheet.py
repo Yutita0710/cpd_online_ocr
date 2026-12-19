@@ -55,6 +55,36 @@ ID_SCALES = (2, 3)   # ขนาดที่ลองเมื่ออ่าน
 CROP_PAD = 12        # เผื่อขอบช่อง (พิกเซล) กันตัวอักษรริมช่องหาย
 MAX_HEADER_LEN = 40   # บรรทัดยาวกว่านี้คือหัวกระดาษ (ชื่อหลักสูตร) ไม่ใช่หัวตาราง
 
+# คำหัวตารางทุกแบบที่เคยเจอ -> คำหลักที่โค้ดใช้ตัดสิน (ไฟล์แต่ละหน่วยงานเขียนหัวตารางไม่เหมือนกัน)
+# รวมคำที่ OCR อ่านผิดบ่อย (ช/ซ, ไม้เอกหาย) และหัวภาษาอังกฤษ เจอไฟล์แบบใหม่ ให้เพิ่มคำในรายการนี้
+# คำภาษาอังกฤษเขียนตัวเล็ก (เทียบแบบไม่สนตัวพิมพ์)
+HEAD_ALIASES = {
+    "เช้า": ("เช้า", "เซ้า", "morning", "a.m.", "ก่อนเที่ยง"),
+    "บ่าย": ("บ่าย", "บาย", "afternoon", "p.m.", "หลังเที่ยง"),
+    "ลำดับ": ("ลำดับ", "ลําดับ", "no.", "seq"),
+    "ชื่อ": ("ชื่อ", "ซื่อ", "ชือ", "ซือ", "first name", "full name", "name-surname"),
+    "สกุล": ("สกุล", "สกล", "surname", "last name", "family name"),
+    "บัตร": ("บัตร", "ประชาชน", "เลขประจำตัว", "id card", "citizen", "national id", "identification"),
+    "CPA": ("cpa", "ผู้สอบ", "ใบอนุญาต"),
+    "ลงชื่อ": ("ลงชื่อ", "ลงซื่อ", "ลายมือ", "ลายเซ็น", "เซ็นชื่อ", "signature", "sign here"),
+}
+
+
+NOT_NAME_HEADS = ("แผนก", "ฝ่าย", "organization", "หน่วยงาน", "บริษัท", "องค์กร", "company", "department")
+
+
+def canon_head(text):
+    """ข้อความหัวตาราง + คำหลักของทุกคำที่ตรงกับ HEAD_ALIASES
+    เช่น "ลงซื่อรอบเซ้า" -> "ลงซื่อรอบเซ้า ชื่อ เช้า ลงชื่อ" ใช้กับหัวตารางเท่านั้น ไม่ใช้กับชื่อคน"""
+    low = text.lower().replace("\u0e4d\u0e32", "\u0e33")  # ํ + า (OCR แยกสระอำ) -> ำ
+    extra = []
+    for main, words in HEAD_ALIASES.items():
+        if main not in text and any(w in low for w in words):
+            extra.append(main)
+    if not extra:
+        return text
+    return text + " " + " ".join(extra)
+
 
 def center(box):
     if len(box) == 4 and not hasattr(box[0], "__len__"):
@@ -237,10 +267,25 @@ def name_slots(slots):
     return out
 
 
+ONE_TIME = re.compile(r"(\d{1,2})\s*[.:]\s*(\d{2})\s*น")
+
+def is_am_word(text):
+    return "เช้า" in canon_head(text)
+
+
+def is_pm_word(text):
+    return "บ่าย" in canon_head(text)
+
+
 def start_hour(text):
-    """ชั่วโมงเริ่มของช่วงเวลา "13.15 - 17.30 น." -> 13 (ไม่มีช่วงเวลา = -1)"""
+    """ชั่วโมงเริ่มของเวลาในหัวคอลัมน์ "13.15 - 17.30 น." หรือ "เวลา 8.30 น." -> 13 / 8 (ไม่มีเวลา = -1)"""
     t = TIME_RANGE.search(text)
-    return int(t.group(1)) if t else -1
+    if t:
+        return int(t.group(1))
+    t = ONE_TIME.search(text)
+    if t:
+        return int(t.group(1))
+    return -1
 
 
 def time_heads(lines, page_h):
@@ -260,15 +305,15 @@ def time_heads(lines, page_h):
 def find_header(lines, page_h):
     kw = [ln for ln in lines
           if len(ln["text"]) <= MAX_HEADER_LEN and ln["cy"] < page_h * 0.5
-          and any(w in ln["text"] for w in HEADER_WORDS)]
+          and any(w in canon_head(ln["text"]) for w in HEADER_WORDS)]
     days = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_day_head(ln)]
     regs = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_reg_head(ln)]
     times = time_heads(lines, page_h)
-    if (not any(any(w in ln["text"] for w in ("เช้า", "บ่าย")) for ln in kw) and len(days) < 2 and not regs
+    if (not any(is_am_word(ln["text"]) or is_pm_word(ln["text"]) for ln in kw) and len(days) < 2 and not regs
             and not times):
         return None, None
     # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย (หรือ วันที่ ... ในใบหลายวัน)
-    sign_y = [ln["cy"] for ln in kw if any(w in ln["text"] for w in ("เช้า", "บ่าย"))]
+    sign_y = [ln["cy"] for ln in kw if is_am_word(ln["text"]) or is_pm_word(ln["text"])]
     if not sign_y and regs:
         sign_y = [ln["cy"] for ln in regs]
     if not sign_y and times and len(days) < 2:
@@ -299,7 +344,7 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
     head_text = {}
     for ln in header:
         c = layout.col_of(ln["cx"])
-        head_text[c] = head_text.get(c, "") + " " + ln["text"]
+        head_text[c] = head_text.get(c, "") + " " + canon_head(ln["text"])
     # ใบหลายวัน: คอลัมน์ที่หัวเป็น "วันที่ ..." ทุกคอลัมน์คือช่องลายเซ็น (วันละ 1 ช่อง หรือ เช้า/บ่ายต่อวัน)
     day_cols = {}
     for ln in header:
@@ -329,18 +374,17 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
     else:
         layout.slots = []
         for c, t in head_text.items():
-            if "เช้า" in t and layout.am < 0:
+            if is_am_word(t) and layout.am < 0:
                 layout.am = c
-            if "บ่าย" in t and layout.pm < 0:
+            if is_pm_word(t) and layout.pm < 0:
                 layout.pm = c
-        if layout.am < 0 and layout.pm < 0:
-            # หัวคอลัมน์เป็นช่วงเวลา: เริ่มก่อนเที่ยง = เช้า, เริ่มเที่ยงขึ้นไป = บ่าย
-            time_cols = sorted((c, start_hour(t)) for c, t in head_text.items() if c >= 0 and start_hour(t) >= 0)
-            for c, hour in time_cols:
-                if hour < 12 and layout.am < 0:
-                    layout.am = c
-                if hour >= 12 and layout.pm < 0:
-                    layout.pm = c
+        # หาคำเช้า/บ่ายไม่ครบ (OCR อ่านผิด): ดูจากเวลาในหัวคอลัมน์ เริ่มก่อนเที่ยง = เช้า, เที่ยงขึ้นไป = บ่าย
+        time_cols = sorted((c, start_hour(t)) for c, t in head_text.items() if c >= 0 and start_hour(t) >= 0)
+        for c, hour in time_cols:
+            if hour < 12 and layout.am < 0 and c != layout.pm:
+                layout.am = c
+            if hour >= 12 and layout.pm < 0 and c != layout.am:
+                layout.pm = c
     if layout.am < 0 or layout.pm < 0 or (layout.am == layout.pm and not layout.slots):
         return None
 
@@ -368,8 +412,10 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
         if (0 <= c < n_cols and c not in layout.sign_cols() and c != layout.id_col
                 and re.search(r"ใบอนุญาต|ผู้สอบ|CPA|ทะเบียน", h) and not re.search(r"บัตร|ประชาชน|ผู้ทำบัญชี", h)):
             layout.cpa_col = c
+    # หัว "ชื่อแผนก / ฝ่าย", "Organization name", "ชื่อบริษัท" ไม่ใช่ชื่อคน
     labelled = [c for c, t in head_text.items()
                 if ("ชื่อ" in t or "สกุล" in t) and not any(w in t for w in SIGN_WORDS)
+                and not any(w in t.lower() for w in NOT_NAME_HEADS)
                 and 0 <= c < n_cols and c not in layout.sign_cols() and c != layout.cpa_col]
     if not labelled and max(name_score) > 0:
         labelled = [name_score.index(max(name_score))]
