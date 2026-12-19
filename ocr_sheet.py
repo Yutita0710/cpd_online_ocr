@@ -44,7 +44,7 @@ SIGN_WORDS = ("ลายมือ", "ลงชื่อ", "ลายเซ็น
 # คำหัวตารางที่ลงมาอยู่ใต้เส้นหัวตาราง (ชื่อ / สกุล แยกสองบรรทัด) ห้ามนับเป็นแถวคน
 HEADER_CELLS = ("สกุล", "นามสกุล", "ชื่อ", "ชื่อสกุล", "ชื่อ-สกุล", "ลำดับ")
 NOT_NAME_WORDS = ("สำนัก", "บริษัท", "จำกัด", "บจก", "มหาชน", "CPD", "หจก", "โรงแรม", "ถนน", "ค่าธรรมเนียม", "หน้าที่")
-PREFIXES = ("ผศ.ดร.", "รศ.ดร.", "ศ.ดร.", "ผศ.", "รศ.", "ดร.", "นางสาว", "น.ส.", "นาย", "นาง", "คุณ")
+PREFIXES = ("ผศ.ดร.", "รศ.ดร.", "ศ.ดร.", "ว่าที่ร.ต.", "ว่าที่ ร.ต.", "ผศ.", "รศ.", "ดร.", "นางสาว", "น.ส.", "นส.", "น.ส", "น.ล.", "นล.", "นาย", "นาง", "คุณ")
 # ลายเซ็น: จำนวนจุดหมึกในช่อง (sigcheck.ink) ช่วงนี้ขึ้น "ไม่แน่ใจ" ให้เจ้าหน้าที่ดู
 # ปรับจากเฉลย (score_answers.py) ห้ามเดา
 SIG_UNSURE_LOW = 150    # น้อยกว่านี้ = ไม่มี (ค่าเดิมของ sigcheck.has_signature)
@@ -142,12 +142,19 @@ LATIN_NAME = re.compile(r"^[A-Za-z][A-Za-z.\x27-]+(?: [A-Za-z][A-Za-z.\x27-]+){1
 
 def looks_like_name(text):
     t = drop_lead_number(text)
-    if not t or re.search(r"\d", t) or any(w in t for w in NOT_NAME_WORDS):
+    if not t or any(w in t for w in NOT_NAME_WORDS):
         return False
-    if SHEET["latin_names"] and LATIN_NAME.match(t):
+    if SHEET["latin_names"] and not re.search(r"\d", t) and LATIN_NAME.match(t):
         return True  # ใบภาษาอังกฤษ เช่น "Apiracha Watcharapongkitti" (เปิดเฉพาะใบที่มีหัวตารางอังกฤษ ไม่งั้นคอลัมน์ "Finance and accounting" ในใบไทยจะถูกนับเป็นชื่อ)
+    # ห้ามมีเลขติดกันตั้งแต่ 2 หลัก (วันที่/เวลา/รหัสเก้าอี้) หรือตัวเลขเกิน 1 ตัว แต่ยอมให้มีเลขหลุด 1 ตัวในชื่อไทยยาว
+    # เพราะ OCR ภาพสแกนมักอ่านสระ/อักษรไทย 1 ตัวเพี้ยนเป็นเลข (เช่น า -> 1, อ -> 0)
+    if re.search(r"\d{2}", t) or len(re.findall(r"\d", t)) > 1:
+        return False
     thai = len(re.findall(r"[\u0E00-\u0E7F]", t))
-    return thai >= 3 and thai >= 0.6 * len(t.replace(" ", ""))
+    non_space = len(t.replace(" ", ""))
+    if re.search(r"\d", t):
+        return thai >= 4 and thai >= 0.7 * non_space
+    return thai >= 3 and thai >= 0.6 * non_space
 
 
 def strip_prefix(text):
@@ -271,7 +278,7 @@ def name_slots(slots):
     return out
 
 
-ONE_TIME = re.compile(r"(\d{1,2})\s*[.:]\s*(\d{2})\s*น")
+ONE_TIME = re.compile(r"(?<!\d)([01]?\d|2[0-3])\s*[.:]\s*([0-5]\d)\s*(?:น|พ|am|pm)?\.?(?!\d)", re.IGNORECASE)
 
 def is_am_word(text):
     return "เช้า" in canon_head(text)
@@ -281,23 +288,26 @@ def is_pm_word(text):
     return "บ่าย" in canon_head(text)
 
 
-def start_hour(text):
-    """ชั่วโมงเริ่มของเวลาในหัวคอลัมน์ "13.15 - 17.30 น." หรือ "เวลา 8.30 น." -> 13 / 8 (ไม่มีเวลา = -1)"""
+def start_minute(text):
+    """เวลาเริ่มเป็นนาทีตั้งแต่ 00:00 เช่น "13.30 น." -> 810, "09.00-12.15" -> 540 (ไม่มีเวลา = -1)"""
     t = TIME_RANGE.search(text)
     if t:
-        return int(t.group(1))
+        return int(t.group(1)) * 60 + int(t.group(2))
     t = ONE_TIME.search(text)
     if t:
-        return int(t.group(1))
+        return int(t.group(1)) * 60 + int(t.group(2))
     return -1
 
 
 def time_heads(lines, page_h):
-    """หัวคอลัมน์ลายเซ็นที่เขียนเป็นช่วงเวลาแทนคำว่า เช้า/บ่าย เช่น "09.00 - 12.15 น." / "13.15 - 17.30 น."
-    ต้องมีอย่างน้อย 2 ช่องในแถวเดียวกัน (ช่วงเวลาบรรทัดเดียวบนหัวกระดาษไม่นับ)"""
+    """หัวคอลัมน์ลายเซ็นที่เขียนเป็นช่วงเวลา ("09.00-12.15 น." / "13.15-17.30 น.")
+    หรือเวลาเริ่ม/จบสำหรับหลักสูตรครึ่งวัน ("13.30 น." / "16.45 น.")
+    ต้องมีอย่างน้อย 2 ช่องในแถวเดียวกัน (เวลาบรรทัดเดียวบนหัวกระดาษไม่นับ)"""
     cand = sorted((ln for ln in lines
                    if ln["cy"] < page_h * 0.5 and len(ln["text"]) <= MAX_HEADER_LEN
-                   and TIME_RANGE.search(ln["text"]) and not ln["text"].strip().startswith("วันที่")),
+                   and not ln["text"].strip().startswith("วันที่")
+                   and (TIME_RANGE.search(ln["text"])
+                        or (len(ln["text"].strip()) <= 18 and ONE_TIME.search(ln["text"])))),
                   key=lambda ln: ln["cy"])
     for first in cand:
         row = [ln for ln in cand if abs(ln["cy"] - first["cy"]) <= 40]
@@ -382,13 +392,17 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
                 layout.am = c
             if is_pm_word(t) and layout.pm < 0:
                 layout.pm = c
-        # หาคำเช้า/บ่ายไม่ครบ (OCR อ่านผิด): ดูจากเวลาในหัวคอลัมน์ เริ่มก่อนเที่ยง = เช้า, เที่ยงขึ้นไป = บ่าย
-        time_cols = sorted((c, start_hour(t)) for c, t in head_text.items() if c >= 0 and start_hour(t) >= 0)
-        for c, hour in time_cols:
-            if hour < 12 and layout.am < 0 and c != layout.pm:
+        # หาคำเช้า/บ่ายไม่ครบ (OCR อ่านผิด หรือหลักสูตรครึ่งวันใช้เวลาเริ่ม/จบ เช่น 13.30 น. / 16.45 น.)
+        time_cols = sorted(((c, start_minute(t)) for c, t in head_text.items() if c >= 0 and start_minute(t) >= 0),
+                           key=lambda item: (item[1], item[0]))
+        for c, mins in time_cols:
+            if mins < 12 * 60 and layout.am < 0 and c != layout.pm:
                 layout.am = c
-            if hour >= 12 and layout.pm < 0 and c != layout.am:
+            if mins >= 12 * 60 and layout.pm < 0 and c != layout.am:
                 layout.pm = c
+        # ครึ่งวัน (ทั้ง 2 ช่องอยู่หลังเที่ยงหรือก่อนเที่ยงทั้งคู่ เช่น 13.30 น. กับ 16.45 น.): ช่องเวลาแรก = เช้า(เริ่ม), ช่องหลัง = บ่าย(จบ)
+        if len(time_cols) >= 2 and (layout.am < 0 or layout.pm < 0):
+            layout.am, layout.pm = time_cols[0][0], time_cols[-1][0]
     if layout.am < 0 or layout.pm < 0 or (layout.am == layout.pm and not layout.slots):
         return None
 
@@ -466,40 +480,143 @@ def split_tall_rows(rows, lines, layout):
     return out
 
 
-# ---------------- ให้ AI (vision) ช่วยดูลายเซ็นที่ OCR ไม่แน่ใจ ----------------
-# ปิดไว้ตามค่าตั้งต้น เปิดด้วยตัวแปรสภาพแวดล้อม OCR_LLM_URL (เช่น http://127.0.0.1:11435)
-# ใช้โมเดลที่รันในเครื่องเท่านั้น ส่งเฉพาะรูปช่องลายเซ็น (ไม่มีเลขบัตรในรูป)
+# ---------------- ให้ AI (vision) ช่วยดูลายเซ็นที่ OCR ไม่แน่ใจ และอ่านหัวกระดาษ ----------------
+# ปิดไว้ตามค่าตั้งต้น เปิดด้วยตัวแปรสภาพแวดล้อม OCR_LLM_URL
+#   - ผ่าน Bifrost (แนะนำ):
+#       OCR_LLM_URL=https://bifrost.tfac.or.th/v1/chat/completions
+#       OCR_LLM_KEY=<x-bf-vk>               (หรือใช้ BIFROST_VK; ห้ามเขียน key ลงโค้ด)
+#       OCR_LLM_CACHE_KEY=internal          (หรือใช้ CACHE_KEY)
+#       OCR_LLM_MODEL=qwen4:35b-a3b-q4_K_M
+#       OCR_LLM_HEADER=1                    (ไม่บังคับ: ให้ AI ช่วยอ่านหัวกระดาษหน้าแรก ไม่มีเลขบัตรในรูป)
+#   - หรือต่อ Ollama ตรง (รุ่นเดิม):
+#       OCR_LLM_URL=http://127.0.0.1:11435
+# ใช้โมเดลที่รันภายในองค์กรเท่านั้น ส่งเฉพาะรูปช่องลายเซ็นหรือหัวกระดาษ (ไม่มีเลขบัตรในรูป)
 LLM_URL = os.environ.get("OCR_LLM_URL", "").rstrip("/")
 LLM_MODEL = os.environ.get("OCR_LLM_MODEL", "qwen4:35b-a3b-q4_K_M")
+LLM_KEY = os.environ.get("OCR_LLM_KEY") or os.environ.get("BIFROST_VK", "")
+LLM_CACHE_KEY = os.environ.get("OCR_LLM_CACHE_KEY") or os.environ.get("CACHE_KEY", "internal")
+LLM_HEADER_ENABLED = os.environ.get("OCR_LLM_HEADER", "0").strip().lower() in ("1", "true", "yes")
+LLM_TIMEOUT = int(os.environ.get("OCR_LLM_TIMEOUT", "120"))
 LLM_PROMPT = ("รูปนี้คือช่องลงลายมือชื่อ 1 ช่องในใบลงทะเบียนภาษาไทย. "
               "ถ้ามีลายมือเขียนชื่อหรือลายเซ็น (ตัวอักษรหรือเส้นหมึกเขียนด้วยมือ ยาวกว่าขีดสั้น ๆ) ให้ signed=true. "
               "ถ้าช่องว่าง หรือมีแค่ขีดสั้น ๆ ขีดกลาง (-) หรือเส้นตาราง ให้ signed=false. "
               'ตอบ JSON เท่านั้น: {"signed": true|false, "reason": "สั้น ๆ"}')
+LLM_HEADER_PROMPT = (
+    "อ่านข้อมูลหัวกระดาษใบลงทะเบียนอบรมนี้ (เฉพาะข้อความที่มองเห็นจริง ห้ามเดา ถ้าไม่มีให้ใส่ค่าว่าง \"\"). "
+    "ตอบเป็น JSON เท่านั้นตามรูปแบบนี้:\n"
+    '{"course_code": "", "course_name": "", "date_text": "", "location": "", "speaker": ""}'
+)
 _llm_failed = False
+
+
+def _is_bifrost_mode():
+    return "/chat/completions" in LLM_URL or bool(LLM_KEY)
+
+
+def _parse_json_reply(text):
+    """แกะ JSON จากคำตอบของโมเดล (รองรับกรณีมี ```json ... ``` ครอบมา)"""
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s*```$", "", s)
+    try:
+        return json.loads(s)
+    except ValueError:
+        m = re.search(r"\{.*\}", s, flags=re.DOTALL)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+def _llm_chat_json(prompt, img, max_tokens=256):
+    """ส่งรูป + prompt ไป Bifrost (OpenAI-compatible) หรือ Ollama ตรง แล้วคืนค่า dict JSON หรือ None"""
+    global _llm_failed
+    if not LLM_URL or _llm_failed or img is None or img.size == 0:
+        return None
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        return None
+    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    if _is_bifrost_mode():
+        url = LLM_URL if "/chat/completions" in LLM_URL else (LLM_URL + "/v1/chat/completions")
+        body = {
+            "model": LLM_MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
+                ],
+            }],
+            "reasoning_effort": "none",
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        headers = {"Content-Type": "application/json"}
+        if LLM_KEY:
+            headers["x-bf-vk"] = LLM_KEY
+        if LLM_CACHE_KEY:
+            headers["x-bf-cache-key"] = LLM_CACHE_KEY
+    else:
+        url = LLM_URL + "/api/chat"
+        body = {
+            "model": LLM_MODEL,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {"temperature": 0},
+            "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+        }
+        headers = {"Content-Type": "application/json"}
+
+    request = urllib.request.Request(url, json.dumps(body).encode("utf-8"), headers)
+    try:
+        with urllib.request.urlopen(request, timeout=LLM_TIMEOUT) as response:
+            raw = json.loads(response.read().decode("utf-8"))
+        if _is_bifrost_mode():
+            content = raw["choices"][0]["message"]["content"]
+        else:
+            content = raw["message"]["content"]
+        if isinstance(content, list):
+            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+        parsed = _parse_json_reply(content)
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        _llm_failed = True  # ต่อไม่ติดครั้งเดียว ข้ามไปทั้งไฟล์ ไม่ให้ OCR ช้าลง
+        print(f"AI (LLM) ใช้งานไม่ได้ ({type(exc).__name__}: {exc}) ที่ {url} ใช้ผล OCR อย่างเดียว")
+        return None
 
 
 def llm_signed(cell_img):
     """AI ดูรูปช่องลายเซ็น: True = มี, False = ไม่มี, None = ถามไม่ได้ (ปิดไว้ / ต่อไม่ติด / ตอบผิดรูปแบบ)"""
-    global _llm_failed
-    if not LLM_URL or _llm_failed or cell_img.size == 0:
-        return None
-    ok, buf = cv2.imencode(".png", cell_img)
-    if not ok:
-        return None
-    body = {"model": LLM_MODEL, "stream": False, "think": False, "format": "json",
-            "options": {"temperature": 0},
-            "messages": [{"role": "user", "content": LLM_PROMPT,
-                          "images": [base64.b64encode(buf.tobytes()).decode("ascii")]}]}
-    request = urllib.request.Request(LLM_URL + "/api/chat", json.dumps(body).encode(),
-                                     {"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            answer = json.loads(json.loads(response.read())["message"]["content"])
-    except (OSError, ValueError, KeyError):
-        _llm_failed = True  # ต่อไม่ติดครั้งเดียว ข้ามไปทั้งไฟล์ ไม่ให้ OCR ช้าลง
-        print("AI ช่วยตรวจลายเซ็นไม่ได้ (ต่อ %s ไม่ติด) ใช้ผล OCR อย่างเดียว" % LLM_URL)
+    answer = _llm_chat_json(LLM_PROMPT, cell_img, max_tokens=128)
+    if not answer:
         return None
     return answer["signed"] if isinstance(answer.get("signed"), bool) else None
+
+
+def llm_read_header(gray, header_bottom, header_out):
+    """ให้ AI (vision) ช่วยอ่านหัวกระดาษเหนือตาราง 1 ครั้งต่อไฟล์ (ไม่มีเลขบัตรหรือรายชื่อผู้เข้าอบรม)
+    เปิดใช้เมื่อตั้ง OCR_LLM_URL และ OCR_LLM_HEADER=1 เท่านั้น"""
+    if not LLM_HEADER_ENABLED or not LLM_URL or header_out is None or header_bottom <= 40:
+        return
+    crop = gray[0:int(min(gray.shape[0], header_bottom)), :]
+    if crop.size == 0:
+        return
+    # ย่อความกว้างไม่เกิน 1400px เพื่อลด token และเวลาตอบสนอง
+    if crop.shape[1] > PAGE_IMG_WIDTH:
+        scale = PAGE_IMG_WIDTH / float(crop.shape[1])
+        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    answer = _llm_chat_json(LLM_HEADER_PROMPT, crop, max_tokens=512)
+    if not answer:
+        return
+    for key in ("course_code", "course_name", "date_text", "location", "speaker"):
+        val = thai_to_arabic(str(answer.get(key) or "").strip())
+        val = mask_ids(val)
+        if val and val not in header_out:
+            header_out.append(val)
 
 
 def ai_refine(label, cell_img):
@@ -609,23 +726,58 @@ def keep_header(header_out, lines, bottom):
             header_out.append(text)
 
 
+HEADER_REREAD_WORDS = ("วัน", "หลักสูตร", "บริษัท", "สมาคม", "สถาบัน", "โรงแรม", "อาคาร", "สถานที่",
+                       "วิทยากร", "ผู้บรรยาย", "รหัส", "256", "202", "พ.ศ")
+
+
+def _ocr_read_relaxed(ocr, crop, drop_below=0.45, junk_below=0.5):
+    """อ่านเฉพาะช่องที่รอบปกติไม่ได้ข้อความ (OpenThai2.2 ค่าตั้งต้นทิ้งบรรทัดที่ conf < 0.8 หรือสระเพี้ยนที่ < 0.9)
+    ผ่อนเกณฑ์ชั่วคราวเฉพาะช่องนี้ แล้วคืนค่าเดิมทันทีใน finally"""
+    rc = getattr(ocr, "cfg", {}).get("rec")
+    if not isinstance(rc, dict):
+        return ocr.read(crop)
+    old_drop, old_junk = rc.get("drop_below"), rc.get("junk_below")
+    try:
+        if old_drop is not None:
+            rc["drop_below"] = min(old_drop, drop_below)
+        if old_junk is not None:
+            rc["junk_below"] = min(old_junk, junk_below)
+        return ocr.read(crop)
+    finally:
+        if old_drop is not None:
+            rc["drop_below"] = old_drop
+        if old_junk is not None:
+            rc["junk_below"] = old_junk
+
+
 def keep_header_reread(ocr, gray, lines, header_bottom, header_out):
-    """อ่านหัวกระดาษ (ชื่อหลักสูตร วันที่) ซ้ำทั้งก้อนอีกครั้ง ใบสแกนตัวเล็กอ่านรอบแรกผิด เช่น "1ฯ ธันวาดม 2561"
-    การอ่านก้อนเดียวบางครั้งได้ "11 ธันวาคม 256๑" ถูกกว่า ใส่เพิ่มเป็นอีกบรรทัด (ฝั่ง PHP ใช้บรรทัดที่ตรงกับระบบ)"""
+    """อ่านหัวกระดาษ (ชื่อหลักสูตร วันที่ วิทยากร สถานที่) ซ้ำทั้งก้อน (1x และขยาย 2x)
+    ใบสแกนตัวเล็กอ่านรอบแรกผิด เช่น "ฯ1 ธันวาคม 2569" หรือ "1ฯ ธันวาดม 2561"
+    การตัดเฉพาะหัวกระดาษแล้วขยายช่วยให้อ่านได้ "11 ธันวาคม 2569" แม่นขึ้น (ฝั่ง PHP เลือกบรรทัดที่ตรง)"""
     if header_out is None:
         return
-    long_lines = [ln for ln in lines if ln["cy"] < header_bottom and len(ln["text"]) > MAX_HEADER_LEN]
-    if not long_lines:
+    # รวมทั้งบรรทัดยาวและบรรทัดสั้นที่มีคำสำคัญของหัวกระดาษ (เช่น บรรทัดวันที่อย่างเดียวที่สั้นกว่า 40 ตัวอักษร)
+    cand_lines = [ln for ln in lines
+                  if ln["cy"] < header_bottom
+                  and (len(ln["text"]) > MAX_HEADER_LEN
+                       or any(w in ln["text"] for w in HEADER_REREAD_WORDS))]
+    if not cand_lines:
         return
-    y0 = int(max(0, min(ln["cy"] for ln in long_lines) - 30))
-    y1 = int(min(gray.shape[0], max(ln["cy"] for ln in long_lines) + 30))
+    y0 = int(max(0, min(ln["cy"] for ln in cand_lines) - 35))
+    y1 = int(min(gray.shape[0], header_bottom, max(ln["cy"] for ln in cand_lines) + 35))
     crop = gray[y0:y1, :]
     if crop.size == 0:
         return
-    for ln in ocr.read(crop)["lines"]:
-        text = mask_ids(thai_to_arabic(ln["text"].strip()))
-        if text and text not in header_out:
-            header_out.append(text)
+    crops = [crop]
+    # ขยาย 2 เท่า (คุมความกว้างไม่เกิน 3200px เพื่อความเร็ว) ช่วยตัวเลขเล็กในหัวเอกสาร
+    scale = min(float(CROP_SCALE), 3200.0 / max(1, crop.shape[1]))
+    if scale > 1.15:
+        crops.append(cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC))
+    for img in crops:
+        for ln in ocr.read(img)["lines"]:
+            text = mask_ids(thai_to_arabic(ln["text"].strip()))
+            if text and text not in header_out:
+                header_out.append(text)
 
 
 def keep_footer(header_out, lines, top):
@@ -639,10 +791,10 @@ def keep_footer(header_out, lines, top):
             header_out.append(text)
 
 
-def read_name_again(ocr, gray, layout, y0, y1, splitter):
+def read_name_again(ocr, gray, layout, y0, y1, splitter, allow_relaxed=False):
     """อ่านช่องชื่อซ้ำ โดยตัดเฉพาะช่อง (เผื่อขอบ) แล้วขยาย CROP_SCALE เท่า
     อ่านทั้งหน้า ตัวอักษรเล็ก บางครั้งตกตัวซ้ำ เช่น "ปัณณ์มณี" อ่านเป็น "ปัณ์มณี"
-    ใช้เป็นคำอ่านที่ 2 เท่านั้น (ถ้าใช้แทนคำอ่านแรก ผลรวมแย่ลง)"""
+    ใช้เป็นคำอ่านที่ 2 (และถ้า allow_relaxed=True และรอบปกติอ่านไม่ได้เลย จะผ่อน confidence ลงชั่วคราว)"""
     texts = []
     for col in layout.name_cols:
         x0 = int(max(0, layout.bounds[col] - CROP_PAD))
@@ -651,7 +803,10 @@ def read_name_again(ocr, gray, layout, y0, y1, splitter):
         if crop.size == 0:
             continue
         crop = cv2.resize(crop, None, fx=CROP_SCALE, fy=CROP_SCALE, interpolation=cv2.INTER_CUBIC)
-        lines = [(center(ln["box"])[0], ln["text"].strip()) for ln in ocr.read(crop)["lines"] if ln["text"].strip()]
+        res_lines = ocr.read(crop)["lines"]
+        if not res_lines and allow_relaxed:
+            res_lines = _ocr_read_relaxed(ocr, crop)["lines"]
+        lines = [(center(ln["box"])[0], ln["text"].strip()) for ln in res_lines if ln["text"].strip()]
         texts += [drop_lead_number(text) for _, text in sorted(lines) if looks_like_name(text)]
     full = drop_repeated_words(" ".join(texts))
     return splitter.split(full) if full else ("", "")
@@ -904,6 +1059,7 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
     keep_header(header_out, lines, layout.header_bottom)
     if layout_prev is None:
         keep_header_reread(ocr, gray, lines, layout.header_bottom, header_out)  # หน้าแรกที่มีหัวตาราง
+        llm_read_header(gray, layout.header_bottom, header_out)  # ถ้าเปิด OCR_LLM_HEADER=1 ให้ AI ช่วยอ่านหัวกระดาษ
     if ys:
         keep_footer(header_out, lines, max(ys) + 5)  # ใต้เส้นล่างสุดของตาราง
 
@@ -935,7 +1091,10 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
             full = " ".join(drop_lead_number(ln["text"]) for ln in name_lines if looks_like_name(ln["text"]))
             full = drop_repeated_words(full)
             first, last = splitter.split(full) if full else ("", "")
-            first2, last2 = read_name_again(ocr, gray, layout, y0, y1, splitter)
+            first2, last2 = read_name_again(ocr, gray, layout, y0, y1, splitter, allow_relaxed=(not first))
+            # รอบแรกอ่านชื่อไม่ได้เลย แต่การตัดช่องขยาย 2 เท่าอ่านได้ -> ยกมาเป็นชื่อหลักไม่ให้แถวถูกทิ้ง
+            if not first and first2:
+                first, last = first2, last2
 
             id_lines = by_col.get(layout.id_col, [])
             found = [i for ln in id_lines for i in ids_in(ln["text"])]
@@ -988,7 +1147,7 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
                 if no_hours == "มี" and not note:
                     note = "ใบระบุ ไม่นับชั่วโมง (ลงนามช่องไม่เก็บชั่วโมง)"
 
-            if not (first or id_no) and sig_am == "ไม่มี" and sig_pm == "ไม่มี":
+            if not (first or id_no or cpa_no) and sig_am == "ไม่มี" and sig_pm == "ไม่มี":
                 continue  # แถวว่าง
             if layout.id_col < 0 and not first:
                 continue  # ใบไม่มีเลขบัตร (เช่น ใบภาษาอังกฤษ) และอ่านชื่อไม่ได้ = ลายเซ็นท้ายใบ ไม่ใช่คน
@@ -997,9 +1156,12 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
             if layout.id_col >= 0 and len(digits(id_no)) < 10:
                 # ใต้ตารางมีข้อความท้ายใบ (ที่อยู่ สถานที่ "พ.ศ. 2543") ที่ถูกนับเป็นแถว: ไม่มีเลขบัตรเลย และ
                 # (ไม่เซ็นทั้งสองช่อง หรืออ่านชื่อไม่ได้) = ไม่ใช่คน
-                # แต่ช่องชื่อและเลขบัตรว่างทั้งคู่ แต่มีลายเซ็น = ลายมือที่ OCR อ่านไม่ออก เก็บไว้ให้เจ้าหน้าที่จับคู่เอง
+                # แต่ถ้าอยู่ในกรอบตารางจริงและมีทั้งชื่อ+สกุล (หรือมีเลขบัตรบางส่วน >= 5 หลัก / เลข CPA) ห้ามทิ้งแถว
+                # เพราะคนจริงอาจไม่เซ็นชื่อและ OCR อ่านเลขบัตรได้ไม่ครบ 13 หลัก
+                in_table = (not ys) or (y1 <= max(ys) + 8)
+                looks_like_real_person = in_table and bool((first and last) or cpa_no or len(digits(id_no)) >= 5)
                 handwriting = not first and not first2 and not digits(id_no) and not raw_id and "มี" in (sig_am, sig_pm)
-                if not handwriting and ((sig_am == "ไม่มี" and sig_pm == "ไม่มี") or not first):
+                if not handwriting and not looks_like_real_person and ((sig_am == "ไม่มี" and sig_pm == "ไม่มี") or not first):
                     continue
             confs = [ln["conf"] for ln in name_lines + id_lines]
             out.append({
@@ -1077,6 +1239,8 @@ def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=No
     pages_out: ถ้าส่ง list มา จะเติมรูปแต่ละหน้า (JPEG base64) ให้"""
     if ocr is None:
         ocr = load_ocr()
+    global _llm_failed
+    _llm_failed = False  # รีเซ็ตต่อไฟล์ เผื่อ Bifrost/Ollama สะดุดชั่วคราวในไฟล์ก่อนหน้า
     splitter = NameSplitter(list_csv)
     SHEET["latin_names"] = False
     rows, layout, turn = [], None, 0
