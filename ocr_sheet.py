@@ -61,14 +61,14 @@ MAX_HEADER_LEN = 40   # บรรทัดยาวกว่านี้คื�
 # รวมคำที่ OCR อ่านผิดบ่อย (ช/ซ, ไม้เอกหาย) และหัวภาษาอังกฤษ เจอไฟล์แบบใหม่ ให้เพิ่มคำในรายการนี้
 # คำภาษาอังกฤษเขียนตัวเล็ก (เทียบแบบไม่สนตัวพิมพ์)
 HEAD_ALIASES = {
-    "เช้า": ("เช้า", "เซ้า", "morning", "a.m.", "ก่อนเที่ยง"),
+    "เช้า": ("เช้า", "เซ้า", "ช่วงเข้า", "morning", "a.m.", "ก่อนเที่ยง"),
     "บ่าย": ("บ่าย", "บาย", "afternoon", "p.m.", "หลังเที่ยง"),
     "ลำดับ": ("ลำดับ", "ลําดับ", "no.", "seq"),
     "ชื่อ": ("ชื่อ", "ซื่อ", "ชือ", "ซือ", "first name", "full name", "name-surname"),
     "สกุล": ("สกุล", "สกล", "surname", "last name", "family name"),
     "บัตร": ("บัตร", "ประชาชน", "เลขประจำตัว", "id card", "citizen", "national id", "identification"),
     "CPA": ("cpa", "ผู้สอบ", "ใบอนุญาต"),
-    "ลงชื่อ": ("ลงชื่อ", "ลงซื่อ", "ลายมือ", "ลายเซ็น", "เซ็นชื่อ", "signature", "sign here"),
+    "ลงชื่อ": ("ลงชื่อ", "ลงซื่อ", "ลายมือ", "ลายเซ็น", "ลายเข็น", "ลายเฆ็น", "ลายเซน", "เซ็นชื่อ", "signature", "sign here"),
 }
 
 
@@ -316,6 +316,12 @@ def time_heads(lines, page_h):
     return []
 
 
+def is_single_sign_head(ln):
+    """หัวคอลัมน์ลายเซ็นเดี่ยว (เช่น ใบครึ่งวัน/in-house ที่มีแค่คอลัมน์ 'ลายเซ็น' หรือ 'ลายมือชื่อ' ช่องเดียว)"""
+    text = canon_head(ln["text"])
+    return len(ln["text"]) <= MAX_HEADER_LEN and "ลงชื่อ" in text and "บัตร" not in text and "ชื่อ-สกุล" not in text
+
+
 def find_header(lines, page_h):
     kw = [ln for ln in lines
           if len(ln["text"]) <= MAX_HEADER_LEN and ln["cy"] < page_h * 0.5
@@ -323,15 +329,21 @@ def find_header(lines, page_h):
     days = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_day_head(ln)]
     regs = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_reg_head(ln)]
     times = time_heads(lines, page_h)
-    if (not any(is_am_word(ln["text"]) or is_pm_word(ln["text"]) for ln in kw) and len(days) < 2 and not regs
-            and not times):
+    singles = [ln for ln in kw if is_single_sign_head(ln)]
+    # ใบรายชื่อที่มีหัวตาราง (ลำดับ / ชื่อ / สกุล / บัตร) พร้อมคอลัมน์ 'ลายเซ็น' ช่องเดียว
+    has_table_kw = any(w in canon_head(ln["text"]) for ln in kw for w in ("ลำดับ", "บัตร", "ชื่อ", "สกุล"))
+    if (not any(is_am_word(ln["text"]) or is_pm_word(ln["text"]) for ln in kw)
+            and len(days) < 2 and not regs and not times
+            and not (singles and has_table_kw)):
         return None, None
-    # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย (หรือ วันที่ ... ในใบหลายวัน)
+    # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย (หรือ วันที่ ... ในใบหลายวัน หรือ ลายเซ็น ช่องเดียว)
     sign_y = [ln["cy"] for ln in kw if is_am_word(ln["text"]) or is_pm_word(ln["text"])]
     if not sign_y and regs:
         sign_y = [ln["cy"] for ln in regs]
     if not sign_y and times and len(days) < 2:
         sign_y = [ln["cy"] for ln in times]
+    if not sign_y and singles and len(days) < 2:
+        sign_y = [ln["cy"] for ln in singles]
     if not sign_y:
         # ใบหลายวัน: หัวคอลัมน์ 2 บรรทัด (วันที่ / เวลา) ใช้ถึงบรรทัดเวลา
         first_day = min(ln["cy"] for ln in days)
@@ -386,23 +398,53 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
     elif len(layout.slots) >= 2:
         layout.am, layout.pm = layout.slots[0][0], layout.slots[1][0]
     else:
-        layout.slots = []
-        for c, t in head_text.items():
-            if is_am_word(t) and layout.am < 0:
-                layout.am = c
-            if is_pm_word(t) and layout.pm < 0:
-                layout.pm = c
-        # หาคำเช้า/บ่ายไม่ครบ (OCR อ่านผิด หรือหลักสูตรครึ่งวันใช้เวลาเริ่ม/จบ เช่น 13.30 น. / 16.45 น.)
-        time_cols = sorted(((c, start_minute(t)) for c, t in head_text.items() if c >= 0 and start_minute(t) >= 0),
-                           key=lambda item: (item[1], item[0]))
-        for c, mins in time_cols:
-            if mins < 12 * 60 and layout.am < 0 and c != layout.pm:
-                layout.am = c
-            if mins >= 12 * 60 and layout.pm < 0 and c != layout.am:
-                layout.pm = c
-        # ครึ่งวัน (ทั้ง 2 ช่องอยู่หลังเที่ยงหรือก่อนเที่ยงทั้งคู่ เช่น 13.30 น. กับ 16.45 น.): ช่องเวลาแรก = เช้า(เริ่ม), ช่องหลัง = บ่าย(จบ)
-        if len(time_cols) >= 2 and (layout.am < 0 or layout.pm < 0):
-            layout.am, layout.pm = time_cols[0][0], time_cols[-1][0]
+        # ใบหลายวันแบบมีหลายคอลัมน์ เช้า/บ่าย (เช่น 15 ธ.ค. เช้า/บ่าย + 16 ธ.ค. เช้า/บ่าย = 4 ช่อง)
+        am_pm_cols = sorted(c for c, t in head_text.items() if c >= 0 and (is_am_word(t) or is_pm_word(t)))
+        if len(am_pm_cols) >= 3:
+            last_date = ""
+            day_i = 0
+            for c in am_pm_cols:
+                col_raw = " ".join(
+                    ln["text"] for ln in sorted((x for x in header if layout.col_of(x["cx"]) == c),
+                                                key=lambda x: x["cy"])
+                )
+                dm = re.search(r"(\d{1,2})\s*([^\s\d]+)\s*(\d{2,4})", col_raw)
+                if dm:
+                    last_date = f"{dm.group(1)} {dm.group(2)} {dm.group(3)}"
+                elif is_am_word(head_text[c]):
+                    day_i += 1
+                    last_date = f"วันที่ {day_i}"
+                period = "เช้า" if is_am_word(head_text[c]) else "บ่าย"
+                label = f"{last_date} {period}".strip() if last_date else f"ช่วงที่ {len(layout.slots) + 1}"
+                layout.slots.append((c, label))
+            layout.am, layout.pm = layout.slots[0][0], layout.slots[1][0]
+        else:
+            layout.slots = []
+            for c, t in head_text.items():
+                if is_am_word(t) and layout.am < 0:
+                    layout.am = c
+                if is_pm_word(t) and layout.pm < 0:
+                    layout.pm = c
+            # หาคำเช้า/บ่ายไม่ครบ (OCR อ่านผิด หรือหลักสูตรครึ่งวันใช้เวลาเริ่ม/จบ เช่น 13.30 น. / 16.45 น.)
+            time_cols = sorted(((c, start_minute(t)) for c, t in head_text.items() if c >= 0 and start_minute(t) >= 0),
+                               key=lambda item: (item[1], item[0]))
+            for c, mins in time_cols:
+                if mins < 12 * 60 and layout.am < 0 and c != layout.pm:
+                    layout.am = c
+                if mins >= 12 * 60 and layout.pm < 0 and c != layout.am:
+                    layout.pm = c
+            # ครึ่งวัน (ทั้ง 2 ช่องอยู่หลังเที่ยงหรือก่อนเที่ยงทั้งคู่ เช่น 13.30 น. กับ 16.45 น.): ช่องเวลาแรก = เช้า(เริ่ม), ช่องหลัง = บ่าย(จบ)
+            if len(time_cols) >= 2 and (layout.am < 0 or layout.pm < 0):
+                layout.am, layout.pm = time_cols[0][0], time_cols[-1][0]
+            # ใบครึ่งวัน/in-house ที่มีช่อง "ลายเซ็น" / "ลายมือชื่อ" ช่องเดียว (ไม่มีเช้า/บ่าย)
+            if layout.am < 0 and layout.pm < 0:
+                sign_cols = sorted(
+                    c for c, t in head_text.items()
+                    if c >= 0 and "ลงชื่อ" in t and "บัตร" not in t and "ชื่อ-สกุล" not in t
+                )
+                if len(sign_cols) == 1:
+                    layout.slots = [(sign_cols[0], title_round)]
+                    layout.am = layout.pm = sign_cols[0]
     if layout.am < 0 or layout.pm < 0 or (layout.am == layout.pm and not layout.slots):
         return None
 
@@ -467,14 +509,33 @@ def name_groups(lines, layout, y0, y1):
 
 
 def split_tall_rows(rows, lines, layout):
-    """แถวที่สูงผิดปกติ และมีชื่อ 2 กลุ่ม = เส้นตารางหาย 1 เส้น แบ่งครึ่งระหว่างสองกลุ่ม"""
+    """แถวที่รวม 2 คนขึ้นไป (เส้นตารางหาย/จาง หรือสูงผิดปกติ) แบ่งกึ่งกลางระหว่างแต่ละกลุ่มชื่อ/เลขบัตร"""
+    if not rows:
+        return []
     median = statistics.median(b - a for a, b in rows)
     out = []
     for a, b in rows:
+        # ใช้กลุ่มชื่อก่อน; ถ้ามีไม่ถึง 2 กลุ่ม ลองเช็กกลุ่มเลขบัตร 13 หลักในกรอบเดียวกัน
         centers = name_groups(lines, layout, a, b)
-        if b - a > median * TALL_ROW and len(centers) >= 2:
-            cut = (centers[0] + centers[1]) / 2
-            out += [(a, cut), (cut, b)]
+        if len(centers) < 2 and layout.id_col >= 0:
+            id_ys = sorted(
+                ln["cy"] for ln in lines
+                if a <= ln["cy"] < b and layout.col_of(ln["cx"]) == layout.id_col and ids_in(ln["text"])
+            )
+            groups = []
+            for y in id_ys:
+                if groups and y - groups[-1][-1] < 25:
+                    groups[-1].append(y)
+                else:
+                    groups.append([y])
+            if len(groups) >= 2:
+                centers = [statistics.mean(g) for g in groups]
+
+        # แบ่งทันทีเมื่อพบ >= 2 กลุ่มชัดเจน (และห่างกัน >= 25px) โดยไม่รอแค่ > 1.7*median
+        # เพราะบางหน้ามีแถวสูงผิดปกติหลายแถวทำให้ค่า median เพี้ยน หรือแถว 2 คนรวมกันสูงแค่ 1.4-1.6 เท่า
+        if len(centers) >= 2 and (b - a > median * 1.15 or (centers[-1] - centers[0]) >= 25):
+            cuts = [a] + [(c1 + c2) / 2 for c1, c2 in zip(centers, centers[1:])] + [b]
+            out += [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
         else:
             out.append((a, b))
     return out
@@ -671,6 +732,22 @@ def row_bounds(lines, layout, ys):
     return [(c - gap / 2, c + gap / 2) for c in centers]
 
 
+def _clamped_group_rows(groups, gap, min_y=None, max_y=None):
+    """สร้างกรอบแถวจากกลุ่มบรรทัด โดยจำกัดขอบระหว่างแถวติดกันไว้ที่กึ่งกลาง ไม่ให้กรอบแถวหนึ่งกินล้ำอีกแถว"""
+    centers = [statistics.mean(g) for g in groups]
+    out = []
+    for i, c in enumerate(centers):
+        top = (centers[i - 1] + c) / 2 if i > 0 else c - gap / 2
+        bot = (c + centers[i + 1]) / 2 if i + 1 < len(centers) else c + gap / 2
+        if min_y is not None:
+            top = max(top, min_y)
+        if max_y is not None:
+            bot = min(bot, max_y)
+        if bot > top:
+            out.append((top, bot))
+    return out
+
+
 def rows_above(rows, lines, layout):
     """เส้นตารางด้านบนจางจนหาไม่เจอ (เช่น ใบสแกนที่เส้นของแถวแรกๆ หาย): แถวที่อยู่เหนือเส้นแรก
     หาจากบรรทัดชื่อ/เลขบัตรแทน (ไม่งั้นแถวบนสุดทั้งหมดจะหายไปจากผล)"""
@@ -687,10 +764,7 @@ def rows_above(rows, lines, layout):
         else:
             groups.append([y])
     gap = statistics.median(b - a for a, b in rows)
-    out = [(statistics.mean(g) - gap / 2, statistics.mean(g) + gap / 2) for g in groups]
-    # แถวสุดท้ายที่หาได้ ห้ามล้ำเข้าแถวแรกที่มีเส้น
-    out[-1] = (out[-1][0], min(out[-1][1], first))
-    return out
+    return _clamped_group_rows(groups, gap, min_y=layout.header_bottom, max_y=first)
 
 
 def rows_below(rows, lines, layout):
@@ -707,7 +781,7 @@ def rows_below(rows, lines, layout):
         else:
             groups.append([y])
     gap = statistics.median(b - a for a, b in rows)
-    return [(statistics.mean(g) - gap / 2, statistics.mean(g) + gap / 2) for g in groups]
+    return _clamped_group_rows(groups, gap, min_y=last)
 
 
 def mask_ids(text):
