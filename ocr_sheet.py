@@ -344,8 +344,13 @@ def find_header(lines, page_h):
             and len(days) < 2 and not regs and not times
             and not (singles and has_table_kw)):
         return None, None
-    # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย (หรือ วันที่ ... ในใบหลายวัน หรือ ลายเซ็น ช่องเดียว)
-    sign_y = [ln["cy"] for ln in kw if is_am_word(ln["text"]) or is_pm_word(ln["text"])]
+    # หัวตารางคือกลุ่มบรรทัดรอบๆ คำว่า เช้า/บ่าย (เอาเฉพาะแถวหัวตารางด้านบนสุด ไม่ให้ลากลงไปโดนชื่อคนในตาราง เช่น นามสกุล "ส้มเช้า")
+    sign_y = [ln["cy"] for ln in kw
+              if (is_am_word(ln["text"]) or is_pm_word(ln["text"]))
+              and not any(ln["text"].strip().startswith(p) for p in PREFIXES)]
+    if sign_y:
+        first_y = min(sign_y)
+        sign_y = [y for y in sign_y if y - first_y <= 90]
     if not sign_y and regs:
         sign_y = [ln["cy"] for ln in regs]
     if not sign_y and times and len(days) < 2:
@@ -727,6 +732,13 @@ def row_bounds(lines, layout, ys):
     key_cols = set(layout.name_cols) | {layout.id_col}
     ys_c = sorted(ln["cy"] for ln in lines
                   if ln["cy"] > layout.header_bottom and layout.col_of(ln["cx"]) in key_cols)
+    if len(ys_c) < 2:
+        # หน้าที่เส้นตารางเอียง/จางจนหาไม่เจอ และรายชื่อเป็นลายมือล้วน: ใช้เลขลำดับในคอลัมน์ซ้ายสุด ("1", "2", ...) หาแถวแทน
+        seq_ys = sorted(ln["cy"] for ln in lines
+                        if ln["cy"] > layout.header_bottom and layout.col_of(ln["cx"]) == 0
+                        and re.fullmatch(r"\d{1,3}", ln["text"].strip()))
+        if len(seq_ys) >= 2:
+            ys_c = seq_ys
     if not ys_c:
         return []
     groups = [[ys_c[0]]]
@@ -737,7 +749,7 @@ def row_bounds(lines, layout, ys):
             groups.append([y])
     centers = [statistics.mean(g) for g in groups]
     gap = statistics.median([b - a for a, b in zip(centers, centers[1:])]) if len(centers) > 1 else 60
-    return [(c - gap / 2, c + gap / 2) for c in centers]
+    return _clamped_group_rows(groups, gap, min_y=layout.header_bottom)
 
 
 def _clamped_group_rows(groups, gap, min_y=None, max_y=None):
@@ -1223,12 +1235,18 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
             score = sc.combo(mask_am, mask_pm) if sig_am != "ไม่มี" and sig_pm != "ไม่มี" else None
             sig_am, sig_pm = ai_refine(sig_am, cell(layout.am)), ai_refine(sig_pm, cell(layout.pm))
             slot_sigs = []
+            handwriting_slot = False
             if layout.slots:
                 # ใบหลายวัน: อ่านทุกช่อง ผลรวมเช้า/บ่าย = ครบทุกช่องหรือไม่ (ใช้ตรรกะเดิมฝั่ง PHP)
                 slot_sigs = [(label, ai_refine(sig_label(sc.ink(cell(c)))[0], cell(c))) for c, label in layout.slots]
                 sig_am = sig_pm = sum_signatures([s for _, s in slot_sigs])
                 score = None
-                if len(digits(id_no)) != 13 and (not first or not last or not any(s == "มี" for _, s in slot_sigs)):
+                in_table_slot = (not ys) or (y1 <= max(ys) + 8)
+                is_footer_slot = any(w in row_text for w in FOOTER_STOP_WORDS)
+                has_sig_ink = any(s == "มี" for _, s in slot_sigs)
+                # แถวเขียนมือทั้งหมด (OCR อ่านชื่อ/เลขบัตรไม่ได้ แต่มีลายเซ็นจริงในตาราง) ต้องเก็บไว้ให้เจ้าหน้าที่จับคู่เอง
+                handwriting_slot = (not first and not last and not is_footer_slot and in_table_slot and has_sig_ink)
+                if not handwriting_slot and len(digits(id_no)) != 13 and (not first or not last or not has_sig_ink):
                     continue  # แถวหัวข้อกลุ่ม (เช่น "สำนักตรวจสอบ...") หรือแถวว่าง ไม่ใช่คน
 
             if layout.nohours >= 0:
@@ -1238,7 +1256,7 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
 
             if not (first or id_no or cpa_no) and sig_am == "ไม่มี" and sig_pm == "ไม่มี":
                 continue  # แถวว่าง
-            if layout.id_col < 0 and not first:
+            if layout.id_col < 0 and not first and not handwriting_slot:
                 continue  # ใบไม่มีเลขบัตร (เช่น ใบภาษาอังกฤษ) และอ่านชื่อไม่ได้ = ลายเซ็นท้ายใบ ไม่ใช่คน
             if norm(first) in HEADER_CELLS and not last and len(digits(id_no)) < 10:
                 continue  # หัวตารางบรรทัดที่ 2 (เช่น "สกุล" "นามสกุล") ไม่ใช่คน

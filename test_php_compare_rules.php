@@ -106,6 +106,10 @@ $chkConflict = ocr_check_course($course541, array(
 ));
 check_eq('course_check weekday conflict same month -> near (yellow)', $chkConflict['schedule']['status'], 'near');
 
+// เคส 846-01: ระบบมีหลายวัน/หลายรอบ (15/12/2569 - 15/09/2569) แต่เอกสารไฟล์นี้มีวันเดียวที่ตรงกัน (15/12/2569) -> match (green)
+$chkPartial = ocr_check_dates(array('2026-12-15', '2026-09-15'), array('2026-12-15'));
+check_eq('ocr_check_dates partial match (15/12 in [15/12, 15/09]) -> match (green)', $chkPartial['status'], 'match');
+
 // 3. ทดสอบตัดคำนำหน้าแบบยืดหยุ่น + สระลอย
 check_eq('clean prefix นส.', ocr_clean_first_name('นส.ธนพร'), 'ธนพร');
 check_eq('clean prefix น.ส', ocr_clean_first_name('น.สธนพร'), 'ธนพร');
