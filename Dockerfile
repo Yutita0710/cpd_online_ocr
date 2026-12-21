@@ -18,7 +18,7 @@ COPY requirements-ocr.txt .
 RUN pip install --no-cache-dir -r requirements-ocr.txt
 
 # สคริปต์และโมเดล (โมเดลอยู่ใน image แล้ว ไม่ต้องดาวน์โหลดตอนรัน)
-COPY ocr_api.py ocr_sheet.py sigcheck.py evalsig.py ./
+COPY ocr_api.py ocr_sheet.py ocr_text.py sigcheck.py evalsig.py ./
 COPY models/OpenThai2.2-OCR-Text/ ./models/OpenThai2.2-OCR-Text/
 
 # ไม่รันด้วย root

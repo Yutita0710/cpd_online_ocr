@@ -40,6 +40,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import ocr_sheet
+import ocr_text
 
 API_KEY = os.environ.get("OCR_API_KEY", "")
 ALLOWED_ORIGINS = {o.strip().rstrip("/") for o in os.environ.get("OCR_ALLOWED_ORIGINS", "").split(",") if o.strip()}
@@ -139,6 +140,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 raise TypeError("body is not an object")
             course_code = str(data.get("course_code", ""))
+            mode = str(data.get("mode", ""))  # "text" = อ่านข้อความทั้งหน้า (Online / E-learning)
             pdf = base64.b64decode(data.get("pdf_base64", ""), validate=True)
             people = data.get("people") or []
             if not isinstance(people, list):
@@ -169,6 +171,14 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                         writer.writerow([str(person.get("first_name", "")), str(person.get("last_name", ""))])
             started = time.time()
+            if mode == "text":
+                # หนังสือยืนยันรายชื่อ / หนังสือรับรอง ที่เป็นภาพสแกน: ข้อความ + ตำแหน่งบรรทัด ไม่ผ่านการอ่านใบลงทะเบียน
+                with OCR_LOCK:
+                    text_pages = ocr_text.process_text(pdf_path, OCR_ENGINE)
+                seconds = round(time.time() - started, 1)
+                log(f"OCR text {course_code} จาก {self.client_address[0]}: {len(text_pages)} หน้า {seconds} วินาที")
+                self.send_json(200, {"ok": True, "mode": "text", "text_pages": text_pages, "seconds": seconds})
+                return
             with OCR_LOCK:
                 header = []  # บรรทัดหัวกระดาษ ใช้เทียบหน่วยงาน / หลักสูตร / วันที่
                 pages = []   # รูปแต่ละหน้า ให้หน้าต่างตรวจแสดงใบพร้อมไฮไลต์แถว
