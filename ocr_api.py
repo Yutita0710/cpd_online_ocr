@@ -48,7 +48,8 @@ ALLOWED_IPS = {ip.strip() for ip in os.environ.get("OCR_ALLOWED_IPS", "").split(
 HOST = os.environ.get("OCR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("OCR_PORT", "8765"))
 MAX_BODY = 45 * 1024 * 1024          # PDF 30 MB หลังเข้ารหัส base64 ใหญ่ขึ้นประมาณ 1.37 เท่า
-COURSE_CODE = re.compile(r"^\d{2}-\d{2}-\d{3}-\d{3,4}-\d{2}$")
+# หลักสูตร E-learning มี "-E" ต่อท้าย (เช่น 69-06-228-009-04-E) ต้องรับด้วย ไม่อย่างนั้นอ่านหลักฐาน E-learning ไม่ได้ (HTTP 400)
+COURSE_CODE = re.compile(r"^\d{2}-\d{2}-\d{3}-\d{3,4}-\d{2}(-E)?$", re.IGNORECASE)
 
 OCR_LOCK = threading.Lock()          # OCR ทีละไฟล์
 OCR_ENGINE = None
