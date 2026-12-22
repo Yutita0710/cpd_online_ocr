@@ -233,6 +233,33 @@ DAY_HEAD = re.compile(r"^วันที่\s*(\d{1,2})\s*([^\s\d]+)\s*(\d{2,4})
 TIME_RANGE = re.compile(r"(\d{1,2})\s*[.:]\s*(\d{2})\s*[-\u2013]+\s*(\d{1,2})\s*[.:]\s*(\d{2})")
 
 
+THAI_MONTHS = (("ม.ค", "มกรา"), ("ก.พ", "กุมภา"), ("มี.ค", "มีนา"), ("เม.ย", "เมษา"), ("พ.ค", "พฤษภา"),
+               ("มิ.ย", "มิถุนา"), ("ก.ค", "กรกฎา"), ("ส.ค", "สิงหา"), ("ก.ย", "กันยา"), ("ต.ค", "ตุลา"),
+               ("พ.ย", "พฤศจิ"), ("ธ.ค", "ธันวา"))
+PAGE_DATE = re.compile(r"(?<![\d\-–])(\d{1,2})\s*([\u0E01-\u0E2E\u0E30-\u0E4C.]{3,12})\s*(?:พ\.?\s*ศ\.?)?\s*(\d{4}|\d{2})(?!\d)")
+DATE_RANGE = re.compile(r"\d{1,2}\s*[-–]\s*\d{1,2}\s*[\u0E01-\u0E4C]|ระหว่าง|ถึง")
+
+
+def page_date(lines, bottom):
+    """ใบเช้า/บ่ายที่แยกหน้าตามวัน: วันที่บนหัวกระดาษของหน้านั้น เช่น "วันพุธที่ 16 ธันวาคม 2569" -> "16 ธ.ค. 69"
+    ข้ามบรรทัดที่เป็นช่วงวันที่ ("16-17 ธันวาคม", "ระหว่างวันที่") ไม่พบ = "" (หน้าต่อใช้วันของหน้าก่อน)"""
+    for ln in sorted(lines, key=lambda x: x["cy"]):
+        if bottom and ln["cy"] >= bottom:
+            break
+        text = ln["text"]
+        if DATE_RANGE.search(text):
+            continue
+        for m in PAGE_DATE.finditer(text):
+            word = m.group(2).replace(" ", "")
+            for short, full in THAI_MONTHS:
+                if word.startswith(short) or word.startswith(full):
+                    day = int(m.group(1))
+                    year = m.group(3)[-2:]
+                    if 1 <= day <= 31:
+                        return "%d %s. %s" % (day, short, year)
+    return ""
+
+
 def is_day_head(ln):
     """หัวคอลัมน์แบบ "วันที่ 23 พ.ย. 69" (ขึ้นต้นด้วยคำว่า วันที่ ไม่ใช่ "ระหว่างวันที่ ...")"""
     return len(ln["text"]) <= MAX_HEADER_LEN + 15 and DAY_HEAD.match(ln["text"]) is not None
@@ -458,6 +485,11 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
                 if len(sign_cols) == 1:
                     layout.slots = [(sign_cols[0], title_round)]
                     layout.am = layout.pm = sign_cols[0]
+            # ใบที่มีช่องเซ็นช่องเดียวชื่อ "ช่วงเช้า" (หรือ "ช่วงบ่าย") ไม่มีอีกช่อง = ช่องเซ็นเดี่ยว
+            if (layout.am < 0) != (layout.pm < 0) and not layout.slots and len(xs) >= 5:
+                only_col = layout.am if layout.am >= 0 else layout.pm
+                layout.slots = [(only_col, title_round)]
+                layout.am = layout.pm = only_col
     if layout.am < 0 or layout.pm < 0 or (layout.am == layout.pm and not layout.slots):
         return None
 
@@ -1043,6 +1075,35 @@ def name_key_of(row):
     return "name:" + name if name else ""
 
 
+def slot_labels_of(row):
+    """ป้ายช่องลายเซ็นรายวันของแถว เช่น {"16 ธ.ค. 69 เช้า", "16 ธ.ค. 69 บ่าย"}"""
+    return set(p.rsplit("=", 1)[0] for p in row["ลายเซ็นรายวัน"].split(";") if p)
+
+
+def split_days_by_page(rows):
+    """ใบเช้า/บ่ายธรรมดาที่แยกหน้าตามวัน (หัวกระดาษแต่ละหน้าเป็นคนละวัน เช่น หน้า 1-3 = 16 ธ.ค., หน้า 4-6 = 17 ธ.ค.)
+    ให้ลายเซ็นเช้า/บ่ายของแต่ละแถวเป็นช่องรายวัน "16 ธ.ค. 69 เช้า" / "16 ธ.ค. 69 บ่าย" แล้ว merge_days รวมคนเดียวกันทุกวัน
+    ใช้เมื่อพบวันที่บนหัวกระดาษอย่างน้อย 2 วัน และไม่มีแถวใดมีช่องรายวันอยู่แล้ว (ใบวันเดียวไม่เปลี่ยน)"""
+    if any(row.get("ลายเซ็นรายวัน") for row in rows):
+        return
+    last = ""
+    page_dates = {}
+    for row in sorted(rows, key=lambda r: int(r["หน้า"])):
+        pno = int(row["หน้า"])
+        if pno not in page_dates:
+            page_dates[pno] = row.get("_pdate") or last  # หน้าต่อที่ไม่มีวันที่ = วันเดียวกับหน้าก่อน
+            last = page_dates[pno]
+    if len(set(d for d in page_dates.values() if d)) < 2:
+        return
+    for row in rows:
+        date = page_dates.get(int(row["หน้า"]), "")
+        if not date:
+            continue
+        pno = int(row["หน้า"])
+        row["ลายเซ็นรายวัน"] = "%s เช้า=%s@%d;%s บ่าย=%s@%d" % (
+            date, row["ลายเซ็นเช้า (OCR)"], pno, date, row["ลายเซ็นบ่าย (OCR)"], pno)
+
+
 def merge_days(rows):
     """ใบหลายวัน: คนเดียวกันอยู่หลายหน้า (วันละกลุ่มหน้า) รวมเป็น 1 แถวต่อคน
     ช่องลายเซ็นรายวันรวมทุกวัน, ลายเซ็นเช้า/บ่ายของแถว = ผลรวมทุกช่อง
@@ -1086,7 +1147,15 @@ def merge_days(rows):
         group = groups[key]
         main = dict(group[0])
         slots = {}
-        for row in group:
+        # แถวยกเลิก/ไม่นับที่มีแถวลงชื่อใหม่ในวันเดียวกัน = เขียนผิดแล้วลงใหม่: ไม่เอาช่องของแถวนั้น และไม่ติด "ไม่นับ"
+        # ถ้าวันนั้นไม่มีแถวอื่น (เช่น ระบุไม่นับชั่วโมงเฉพาะวันที่ 2) ยังใช้แถวนั้นและติดหมายเหตุเหมือนเดิม
+        counted = [row for row in group if "ไม่นับ" not in row["หมายเหตุ"]]
+        counted_labels = set()
+        for row in counted:
+            counted_labels |= slot_labels_of(row)
+        redone = [row for row in group if row not in counted and counted and slot_labels_of(row) <= counted_labels]
+        used = [row for row in group if row not in redone]
+        for row in used:
             for part in row["ลายเซ็นรายวัน"].split(";"):
                 if not part:
                     continue
@@ -1103,7 +1172,8 @@ def merge_days(rows):
                 main["เลขบัตร (OCR)"] = row["เลขบัตร (OCR)"]
                 main["เลขบัตร (ดิบ)"] = ""
         ordered = sorted(slots.items(), key=lambda kv: int(kv[1][1]))  # เรียงตามหน้าที่พบ (หน้าเรียงตามวัน)
-        for row in group:
+        main["หมายเหตุ"] = (counted or group)[0]["หมายเหตุ"]
+        for row in used:
             if "ไม่นับ" in row["หมายเหตุ"]:
                 main["หมายเหตุ"] = row["หมายเหตุ"]
         # ตำแหน่งแถวของคนนี้ทุกหน้า [หน้า, y0, y1] ให้หน้าต่างตรวจวาดกรอบสีฟ้าและ ✓ ได้ทุกหน้า (ไม่ส่งไป PHP)
@@ -1163,6 +1233,8 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
         llm_read_header(gray, layout.header_bottom, header_out)  # ถ้าเปิด OCR_LLM_HEADER=1 ให้ AI ช่วยอ่านหัวกระดาษ
     if ys:
         keep_footer(header_out, lines, max(ys) + 5)  # ใต้เส้นล่างสุดของตาราง
+    # ใบเช้า/บ่ายธรรมดา: วันที่บนหัวกระดาษของหน้านี้ (ใช้แยกวัน เมื่อหลักสูตรหลายวันแยกหน้าตามวัน)
+    this_page_date = "" if layout.slots else page_date(lines, layout.header_bottom)
 
     out = []
     for y0, y1 in row_bounds(lines, layout, ys):
@@ -1279,7 +1351,7 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
                 "ลายเซ็นเช้า (OCR)": sig_am, "ลายเซ็นบ่าย (OCR)": sig_pm, "หมึกเช้า": ink_am, "หมึกบ่าย": ink_pm,
                 "เลขบัตร (ดิบ)": "" if checksum_ok_safe(id_no) else (raw_id or digits(id_no)), "_img": row_image(gray, y0, y1),
                 "ลายเซ็นรายวัน": ";".join("%s=%s@%d" % (label, sig, pno) for label, sig in slot_sigs),
-                "เลข CPA (OCR)": cpa_no,
+                "เลข CPA (OCR)": cpa_no, "_pdate": this_page_date,
                 # ตำแหน่งแถวบนหน้า (สัดส่วน 0-1 ของความสูงหน้า) ใช้ไฮไลต์แถวบนรูปหน้าในเบราว์เซอร์
                 "_y0": round(max(0, y0) / page_h, 4), "_y1": round(min(page_h, y1) / page_h, 4),
                 "คะแนนลายเซ็นเช้า-บ่ายเหมือนกัน (0-1)": "" if score is None else round(score, 3),
@@ -1384,6 +1456,7 @@ def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=No
         if skipped:
             raise SheetError(f"อ่านรายชื่อจากไฟล์ไม่ได้ (ข้าม {skipped} หน้า สาเหตุล่าสุด: {last_reason})")
         raise SheetError("ไม่พบตารางรายชื่อผู้เข้าอบรมในไฟล์ (ไม่เจอหัวตาราง ลำดับ/ชื่อ-สกุล/ลายมือชื่อ) กรุณาตรวจว่าเป็นใบลงทะเบียนของหลักสูตรนี้")
+    split_days_by_page(rows)
     if any(row.get("ลายเซ็นรายวัน") for row in rows):
         rows = merge_days(rows)
     for i, row in enumerate(rows, 1):
