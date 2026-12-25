@@ -390,6 +390,16 @@ def find_header(lines, page_h):
         sign_y = [ln["cy"] for ln in days] + [ln["cy"] for ln in lines
                                               if TIME_RANGE.search(ln["text"]) and first_day <= ln["cy"] <= first_day + 150]
     top, bottom = min(sign_y) - 90, max(sign_y) + 45
+    # หัวตาราง 2 ชั้น: ชั้นบน "ลงชื่อช่วงเช้า/บ่าย" ชั้นล่าง "ลำดับ / ชื่อ / นามสกุล / รหัส ..." อยู่ต่ำกว่าเส้นตัดเดิม
+    # ถ้าเจอบรรทัด "ลำดับ" ใต้เส้นตัดในระยะใกล้ ขยายหัวตารางให้รวมแถวชื่อคอลัมน์ทั้งแถว
+    lead_y = [ln["cy"] for ln in lines
+              if bottom < ln["cy"] <= bottom + 80 and len(ln["text"]) <= MAX_HEADER_LEN
+              and canon_head(ln["text"]).strip() == "ลำดับ"]
+    if lead_y:
+        row_y = min(lead_y)
+        extra = [ln["cy"] for ln in lines
+                 if bottom < ln["cy"] <= row_y + 15 and len(ln["text"]) <= MAX_HEADER_LEN]
+        bottom = max(extra) + 20
     header = [ln for ln in lines if top <= ln["cy"] <= bottom and len(ln["text"]) <= MAX_HEADER_LEN]
     return header, bottom
 
