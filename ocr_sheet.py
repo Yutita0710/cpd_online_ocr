@@ -351,10 +351,16 @@ def time_heads(lines, page_h):
     return []
 
 
+DOC_TITLE_PREFIXES = ("ใบลง", "ใบเซ็น", "แบบลง", "ใบรายชื่อ")
+
+
 def is_single_sign_head(ln):
     """หัวคอลัมน์ลายเซ็นเดี่ยว (เช่น ใบครึ่งวัน/in-house ที่มีแค่คอลัมน์ 'ลายเซ็น' หรือ 'ลายมือชื่อ' ช่องเดียว)"""
-    text = canon_head(ln["text"])
-    return len(ln["text"]) <= MAX_HEADER_LEN and "ลงชื่อ" in text and "บัตร" not in text and "ชื่อ-สกุล" not in text
+    raw = ln["text"].strip()
+    if raw.startswith(DOC_TITLE_PREFIXES):
+        return False
+    text = canon_head(raw)
+    return len(raw) <= MAX_HEADER_LEN and "ลงชื่อ" in text and "บัตร" not in text and "ชื่อ-สกุล" not in text
 
 
 def find_header(lines, page_h):
@@ -365,8 +371,20 @@ def find_header(lines, page_h):
     regs = [ln for ln in lines if ln["cy"] < page_h * 0.5 and is_reg_head(ln)]
     times = time_heads(lines, page_h)
     singles = [ln for ln in kw if is_single_sign_head(ln)]
-    # ใบรายชื่อที่มีหัวตาราง (ลำดับ / ชื่อ / สกุล / บัตร) พร้อมคอลัมน์ 'ลายเซ็น' ช่องเดียว
-    has_table_kw = any(w in canon_head(ln["text"]) for ln in kw for w in ("ลำดับ", "บัตร", "ชื่อ", "สกุล"))
+    # หัวคอลัมน์อื่นในตาราง (ไม่นับช่องลงชื่อเอง เพราะ "ลงชื่อ" มีคำว่า "ชื่อ" อยู่ข้างใน)
+    col_kw = [ln for ln in kw
+              if not is_single_sign_head(ln)
+              and not ln["text"].strip().startswith(DOC_TITLE_PREFIXES)
+              and any(w in canon_head(ln["text"]) for w in ("ลำดับ", "บัตร", "ชื่อ", "สกุล", "CPA"))]
+    if singles and col_kw:
+        # เลือกเฉพาะหัวคอลัมน์ลายเซ็นที่อยู่แนวเดียวกับแถวหัวตาราง (กันชื่อเรื่องบนหัวกระดาษหลุดเข้ามา)
+        scored = [(sum(1 for k in col_kw if abs(s["cy"] - k["cy"]) <= 60), s) for s in singles]
+        best_hits = max(hits for hits, _ in scored)
+        singles = [s for hits, s in scored if hits == best_hits and hits > 0]
+    else:
+        singles = []
+    # ใบรายชื่อที่มีหัวตาราง (ลำดับ / ชื่อ / สกุล / บัตร / CPA) พร้อมคอลัมน์ 'ลายเซ็น' ช่องเดียว
+    has_table_kw = bool(col_kw)
     if (not any(is_am_word(ln["text"]) or is_pm_word(ln["text"]) for ln in kw)
             and len(days) < 2 and not regs and not times
             and not (singles and has_table_kw)):
@@ -382,14 +400,17 @@ def find_header(lines, page_h):
         sign_y = [ln["cy"] for ln in regs]
     if not sign_y and times and len(days) < 2:
         sign_y = [ln["cy"] for ln in times]
+    from_singles = False
     if not sign_y and singles and len(days) < 2:
         sign_y = [ln["cy"] for ln in singles]
+        from_singles = True
     if not sign_y:
         # ใบหลายวัน: หัวคอลัมน์ 2 บรรทัด (วันที่ / เวลา) ใช้ถึงบรรทัดเวลา
         first_day = min(ln["cy"] for ln in days)
         sign_y = [ln["cy"] for ln in days] + [ln["cy"] for ln in lines
                                               if TIME_RANGE.search(ln["text"]) and first_day <= ln["cy"] <= first_day + 150]
-    top, bottom = min(sign_y) - 90, max(sign_y) + 45
+    top_pad = 45 if from_singles else 90
+    top, bottom = min(sign_y) - top_pad, max(sign_y) + 45
     # หัวตาราง 2 ชั้น: ชั้นบน "ลงชื่อช่วงเช้า/บ่าย" ชั้นล่าง "ลำดับ / ชื่อ / นามสกุล / รหัส ..." อยู่ต่ำกว่าเส้นตัดเดิม
     # ถ้าเจอบรรทัด "ลำดับ" ใต้เส้นตัดในระยะใกล้ ขยายหัวตารางให้รวมแถวชื่อคอลัมน์ทั้งแถว
     lead_y = [ln["cy"] for ln in lines
@@ -520,6 +541,14 @@ def build_layout(lines, header, header_bottom, xs, prev_bounds=None, title_round
             id_score[c] += 0.5
     if max(id_score) >= 1:
         layout.id_col = id_score.index(max(id_score))
+    elif max(id_score) == 0.5:
+        # ใบลายมือที่ OCR ทั้งหน้ายังอ่านเลข 13 หลักไม่ครบ แต่หัวคอลัมน์ระบุชัดว่าเป็นเลขบัตรประชาชน
+        id_heads = [c for c, t in head_text.items()
+                    if 0 <= c < n_cols and c not in layout.sign_cols() and c != layout.cpa_col
+                    and re.search(r"เลขบัตร|บัตรประชาชน|เลขประจำตัว", t.replace(" ", ""))
+                    and not re.search(r"ผู้สอบ|CPA|ผู้ทำบัญชี", t.replace(" ", ""))]
+        if len(id_heads) == 1:
+            layout.id_col = id_heads[0]
 
     # คอลัมน์เลขทะเบียนผู้สอบบัญชี: หัวมีคำว่า ใบอนุญาต / ผู้สอบบัญชี / CPA / ทะเบียน (ไม่ใช่คอลัมน์เลขบัตรหรือผู้ทำบัญชี)
     for c, t in head_text.items():
@@ -1326,8 +1355,8 @@ def read_page(ocr, gray, pno, layout_prev, splitter, header_out=None, result=Non
                 in_table_slot = (not ys) or (y1 <= max(ys) + 8)
                 is_footer_slot = any(w in row_text for w in FOOTER_STOP_WORDS)
                 has_sig_ink = any(s == "มี" for _, s in slot_sigs)
-                # แถวเขียนมือทั้งหมด (OCR อ่านชื่อ/เลขบัตรไม่ได้ แต่มีลายเซ็นจริงในตาราง) ต้องเก็บไว้ให้เจ้าหน้าที่จับคู่เอง
-                handwriting_slot = (not first and not last and not is_footer_slot and in_table_slot and has_sig_ink)
+                # แถวเขียนมือ (OCR อ่านชื่อ/สกุล/เลขบัตรได้ไม่ครบ แต่มีลายเซ็นจริงในตาราง) ต้องเก็บไว้ให้เจ้าหน้าที่จับคู่เอง
+                handwriting_slot = (not is_footer_slot and in_table_slot and has_sig_ink and (not first or not last))
                 if not handwriting_slot and len(digits(id_no)) != 13 and (not first or not last or not has_sig_ink):
                     continue  # แถวหัวข้อกลุ่ม (เช่น "สำนักตรวจสอบ...") หรือแถวว่าง ไม่ใช่คน
 
