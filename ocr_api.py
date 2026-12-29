@@ -51,6 +51,8 @@ MAX_BODY = 45 * 1024 * 1024          # PDF 30 MB หลังเข้ารห�
 # หลักสูตร E-learning มี "-E" ต่อท้าย (เช่น 69-06-228-009-04-E) ต้องรับด้วย ไม่อย่างนั้นอ่านหลักฐาน E-learning ไม่ได้ (HTTP 400)
 COURSE_CODE = re.compile(r"^\d{2}-\d{2}-\d{3}-\d{3,4}-\d{2}(-E)?$", re.IGNORECASE)
 
+MAX_CHUNK_PAGES = 40                 # ส่งทีละช่วงหน้า: ครั้งละไม่เกินนี้ (ประมาณ 3.5 วินาทีต่อหน้า ต้องเสร็จก่อน 100 วินาที)
+
 OCR_LOCK = threading.Lock()          # OCR ทีละไฟล์
 OCR_ENGINE = None
 
@@ -146,11 +148,21 @@ class Handler(BaseHTTPRequestHandler):
             people = data.get("people") or []
             if not isinstance(people, list):
                 people = []
+            # ส่งทีละช่วงหน้า: page_start..page_end (เริ่มที่ 1) ไม่ส่ง = อ่านทั้งไฟล์ในคำขอเดียวเหมือนเดิม
+            page_start = int(data.get("page_start") or 0)
+            page_end = int(data.get("page_end") or 0)
         except (ValueError, TypeError):
             self.send_json(400, {"ok": False, "error": "ข้อมูลที่ส่งมาไม่ถูกต้อง (ไฟล์อาจส่งมาไม่ครบ) กรุณาลองใหม่"})
             return
         if not COURSE_CODE.match(course_code):
             self.send_json(400, {"ok": False, "error": "รหัสหลักสูตรไม่ถูกต้อง"})
+            return
+        if mode == "merge":
+            self.merge_rows(course_code, data)
+            return
+        chunked = page_start > 0
+        if chunked and (page_end < page_start or page_end - page_start + 1 > MAX_CHUNK_PAGES):
+            self.send_json(400, {"ok": False, "error": f"ช่วงหน้าไม่ถูกต้อง (ครั้งละไม่เกิน {MAX_CHUNK_PAGES} หน้า)"})
             return
         if not pdf.startswith(b"%PDF-"):
             self.send_json(400, {"ok": False, "error": "ไฟล์นี้ไม่ใช่ PDF จริง (อาจเป็นรูปหรือไฟล์อื่นที่เปลี่ยนชื่อเป็น .pdf)"})
@@ -172,6 +184,28 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                         writer.writerow([str(person.get("first_name", "")), str(person.get("last_name", ""))])
             started = time.time()
+            if chunked and mode == "text":
+                with OCR_LOCK:
+                    text_pages, total = ocr_text.process_text_range(pdf_path, OCR_ENGINE, page_start, page_end)
+                seconds = round(time.time() - started, 1)
+                log(f"OCR text {course_code} หน้า {page_start}-{page_end}/{total}: {len(text_pages)} หน้า {seconds} วินาที")
+                self.send_json(200, {"ok": True, "mode": "text", "text_pages": text_pages, "page_count": total,
+                                     "seconds": seconds})
+                return
+            if chunked:
+                state = data.get("state")
+                with OCR_LOCK:
+                    header = []
+                    pages = []
+                    rows, state, total, skipped, last_reason = ocr_sheet.process_page_range(
+                        pdf_path, page_start, page_end, list_path, OCR_ENGINE, header, pages, state)
+                seconds = round(time.time() - started, 1)
+                log(f"OCR {course_code} หน้า {page_start}-{page_end}/{total}: {len(rows)} แถว {seconds} วินาที")
+                # แถวยังไม่รวมวัน / ไม่มีลำดับบนใบ เบราว์เซอร์รวมทุกช่วงแล้วส่ง mode=merge
+                self.send_json(200, {"ok": True, "rows": rows, "header": header[:300], "pages": pages,
+                                     "page_count": total, "state": state, "skipped": skipped,
+                                     "last_reason": last_reason, "seconds": seconds})
+                return
             if mode == "text":
                 # หนังสือยืนยันรายชื่อ / หนังสือรับรอง ที่เป็นภาพสแกน: ข้อความ + ตำแหน่งบรรทัด ไม่ผ่านการอ่านใบลงทะเบียน
                 with OCR_LOCK:
@@ -199,6 +233,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {"ok": False, "error": "OCR อ่านไฟล์ไม่สำเร็จ (" + type(e).__name__ + ") ดู log ของเครื่อง OCR"})
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    def merge_rows(self, course_code, data):
+        """รวมแถวของทุกช่วงหน้า (แยกวันตามหน้า รวมคนเดียวกัน ใส่ลำดับบนใบ) ไม่ต้องส่ง PDF มา"""
+        rows = data.get("rows")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            self.send_json(400, {"ok": False, "error": "ข้อมูลแถวที่ส่งมารวมไม่ถูกต้อง"})
+            return
+        try:
+            skipped = int(data.get("skipped") or 0)
+            last_reason = str(data.get("last_reason") or "")
+            merged = ocr_sheet.finish_rows(rows, skipped, last_reason)
+        except ocr_sheet.SheetError as e:
+            self.send_json(422, {"ok": False, "error": str(e)})
+            return
+        except (KeyError, TypeError, ValueError) as e:
+            log(f"OCR merge {course_code} ผิดพลาด: {type(e).__name__}: {e}")
+            self.send_json(400, {"ok": False, "error": "ข้อมูลแถวที่ส่งมารวมไม่ครบ (" + type(e).__name__ + ")"})
+            return
+        log(f"OCR merge {course_code}: {len(rows)} -> {len(merged)} แถว")
+        self.send_json(200, {"ok": True, "rows": merged})
 
     def log_message(self, fmt, *args):
         pass  # ไม่ใช้ log ของ http.server (ใช้ log() แทน)

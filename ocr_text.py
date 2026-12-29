@@ -22,9 +22,24 @@ def box_edges(box):
 
 def process_text(pdf_path, ocr):
     ocr_sheet.check_pdf(pdf_path)
+    pages = read_text_pages(enumerate(sc.render(pdf_path), 1), ocr, MAX_TEXT_PAGES)
+    if not pages:
+        raise ocr_sheet.SheetError("ไฟล์ PDF ไม่มีหน้าให้อ่าน")
+    return pages
+
+
+def process_text_range(pdf_path, ocr, page_start, page_end):
+    """อ่านเฉพาะหน้า page_start..page_end (ส่งทีละช่วงหน้า ให้แต่ละคำขอเสร็จก่อนเว็บตัดการเชื่อมต่อ)
+    คืน (หน้าในช่วงนี้, จำนวนหน้าทั้งไฟล์) ช่วงที่ไม่มีหน้าอ่านได้ไม่ถือว่าผิด"""
+    total = ocr_sheet.check_pdf(pdf_path, ocr_sheet.MAX_PAGES_CHUNKED)
+    pages = read_text_pages(ocr_sheet.render_range(pdf_path, page_start, page_end), ocr, None)
+    return pages, total
+
+
+def read_text_pages(pages_iter, ocr, max_pages):
     pages = []
-    for pno, gray in enumerate(sc.render(pdf_path), 1):
-        if pno > MAX_TEXT_PAGES:
+    for pno, gray in pages_iter:
+        if max_pages is not None and pno > max_pages:
             break
         if gray.size == 0:
             continue
@@ -46,6 +61,4 @@ def process_text(pdf_path, ocr):
             })
         lines.sort(key=lambda one: (one["y0"], one["x0"]))
         pages.append({"page": pno, "image": ocr_sheet.page_image(gray), "lines": lines})
-    if not pages:
-        raise ocr_sheet.SheetError("ไฟล์ PDF ไม่มีหน้าให้อ่าน")
     return pages

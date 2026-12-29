@@ -1429,11 +1429,13 @@ class SheetError(Exception):
 
 
 MAX_PAGES = 150          # มากกว่านี้ OCR นานเกินเวลาที่เว็บรอ (ประมาณ 3 วินาทีต่อหน้า)
+MAX_PAGES_CHUNKED = 1000  # ส่งทีละช่วงหน้า: แต่ละคำขอสั้น จึงรับไฟล์ที่มีหน้ามากกว่าได้
 MAX_PAGE_POINTS = 5000   # ด้านยาวของหน้า (point) เกินนี้ไม่ใช่กระดาษ A4/A3 ปกติ เปิดแล้วกินหน่วยความจำมาก
 
 
-def check_pdf(pdf_path):
-    """ตรวจไฟล์ก่อน OCR ถ้าเป็นไฟล์แปลก ให้บอกเหตุผลเป็นภาษาไทยแทนการล้มกลางทาง"""
+def check_pdf(pdf_path, max_pages=MAX_PAGES):
+    """ตรวจไฟล์ก่อน OCR ถ้าเป็นไฟล์แปลก ให้บอกเหตุผลเป็นภาษาไทยแทนการล้มกลางทาง
+    คืนจำนวนหน้าทั้งไฟล์"""
     try:
         doc = sc.pymupdf.open(pdf_path)
     except Exception as exc:  # noqa: BLE001
@@ -1443,38 +1445,73 @@ def check_pdf(pdf_path):
             raise SheetError("ไฟล์ PDF มีรหัสผ่าน กรุณาเอารหัสผ่านออกก่อนนำเข้า")
         if doc.page_count == 0:
             raise SheetError("ไฟล์ PDF ไม่มีหน้าให้อ่าน")
-        if doc.page_count > MAX_PAGES:
-            raise SheetError(f"ไฟล์มี {doc.page_count} หน้า มากเกิน {MAX_PAGES} หน้า กรุณาแบ่งไฟล์แล้วนำเข้าทีละส่วน")
+        if doc.page_count > max_pages:
+            raise SheetError(f"ไฟล์มี {doc.page_count} หน้า มากเกิน {max_pages} หน้า กรุณาแบ่งไฟล์แล้วนำเข้าทีละส่วน")
         for page in doc:
             if max(page.rect.width, page.rect.height) > MAX_PAGE_POINTS:
                 raise SheetError(f"หน้า {page.number + 1} มีขนาดใหญ่ผิดปกติ กรุณาสแกนใหม่เป็นขนาด A4")
             if page.rect.width < 50 or page.rect.height < 50:
                 raise SheetError(f"หน้า {page.number + 1} มีขนาดเล็กผิดปกติ กรุณาสแกนใหม่เป็นขนาด A4")
+        return doc.page_count
     finally:
         doc.close()
 
 
-def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=None):
-    """OCR ทั้งไฟล์ คืนค่า list ของ dict ตามคอลัมน์ OUT_COLUMNS (ใช้ทั้งจาก command line และ ocr_api.py)
-    header_out: ถ้าส่ง list มา จะเติมบรรทัดหัวกระดาษ (ชื่อหลักสูตร หน่วยงาน วันที่) ให้
-    pages_out: ถ้าส่ง list มา จะเติมรูปแต่ละหน้า (JPEG base64) ให้"""
-    if ocr is None:
-        ocr = load_ocr()
-    global _llm_failed
-    _llm_failed = False  # รีเซ็ตต่อไฟล์ เผื่อ Bifrost/Ollama สะดุดชั่วคราวในไฟล์ก่อนหน้า
-    splitter = NameSplitter(list_csv)
-    SHEET["latin_names"] = False
-    rows, layout, turn = [], None, 0
-    skipped, last_reason = 0, ""
-    check_pdf(pdf_path)
+def render_range(pdf_path, page_start, page_end):
+    """รูปขาวดำของหน้า page_start..page_end (เริ่มที่ 1, รวมหน้าสุดท้าย) คืน [(เลขหน้า, รูป), ...]"""
+    out = []
+    doc = sc.pymupdf.open(pdf_path)
     try:
-        pages_iter = list(enumerate(sc.render(pdf_path), 1))
-    except MemoryError:
-        raise SheetError("ไฟล์ใหญ่เกินกว่าที่เครื่อง OCR จะเปิดได้ กรุณาแบ่งไฟล์ให้เล็กลงแล้วลองใหม่")
-    except Exception as exc:  # noqa: BLE001
-        raise SheetError("เปิดไฟล์ PDF ไม่ได้ ไฟล์อาจเสียหรือมีรหัสผ่าน กรุณาตรวจไฟล์แล้วลองใหม่") from exc
-    if not pages_iter:
-        raise SheetError("ไฟล์ PDF ไม่มีหน้าให้อ่าน")
+        for index in range(page_start - 1, min(page_end, doc.page_count)):
+            pix = doc[index].get_pixmap(dpi=sc.DPI, colorspace=sc.pymupdf.csGRAY)
+            gray = sc.np.frombuffer(pix.samples, sc.np.uint8).reshape(pix.h, pix.w)
+            out.append((index + 1, gray))
+    finally:
+        doc.close()
+    return out
+
+
+def layout_to_state(layout):
+    """Layout -> dict ส่งกลับให้เบราว์เซอร์ แล้วส่งมาอีกครั้งพร้อมช่วงหน้าถัดไป (หน้าต่อที่ไม่มีหัวตารางใช้ค่านี้)"""
+    if layout is None:
+        return None
+    return {
+        "bounds": [int(x) for x in layout.bounds],
+        "am": int(layout.am),
+        "pm": int(layout.pm),
+        "id_col": int(layout.id_col),
+        "name_cols": [int(c) for c in layout.name_cols],
+        "header_bottom": int(layout.header_bottom),
+        "slots": [[int(c), str(label)] for c, label in layout.slots],
+        "nohours": int(layout.nohours),
+        "cpa_col": int(layout.cpa_col),
+    }
+
+
+def layout_from_state(data):
+    """dict จาก layout_to_state -> Layout (ข้อมูลผิดรูปแบบ = None เหมือนเริ่มไฟล์ใหม่)"""
+    if not isinstance(data, dict):
+        return None
+    try:
+        return Layout(
+            [int(x) for x in data["bounds"]],
+            int(data["am"]),
+            int(data["pm"]),
+            int(data["id_col"]),
+            [int(c) for c in data["name_cols"]],
+            int(data["header_bottom"]),
+            [(int(c), str(label)) for c, label in data["slots"]],
+            int(data["nohours"]),
+            int(data["cpa_col"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def read_pages(ocr, pages_iter, splitter, header_out, pages_out, layout, turn):
+    """อ่านทีละหน้า คืน (แถวดิบ, layout ล่าสุด, การหมุนหน้าล่าสุด, จำนวนหน้าที่ข้าม, สาเหตุล่าสุด)"""
+    rows = []
+    skipped, last_reason = 0, ""
     for pno, gray in pages_iter:
         if gray.size == 0:
             skipped += 1
@@ -1491,6 +1528,11 @@ def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=No
             print(f"page {pno}: skip page ({last_reason})")
             continue
         rows += page_rows
+    return rows, layout, turn, skipped, last_reason
+
+
+def finish_rows(rows, skipped=0, last_reason=""):
+    """หลังอ่านครบทุกหน้า: แยกวันตามหน้า รวมคนเดียวกันข้ามหน้า แล้วใส่ลำดับบนใบ"""
     if not rows:
         if skipped:
             raise SheetError(f"อ่านรายชื่อจากไฟล์ไม่ได้ (ข้าม {skipped} หน้า สาเหตุล่าสุด: {last_reason})")
@@ -1501,6 +1543,66 @@ def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=No
     for i, row in enumerate(rows, 1):
         row["ลำดับบนใบ"] = i
     return rows
+
+
+def process_page_range(pdf_path, page_start, page_end, list_csv=None, ocr=None, header_out=None,
+                       pages_out=None, state=None):
+    """อ่านเฉพาะหน้า page_start..page_end ต่อจากช่วงก่อนหน้า (state) ให้แต่ละคำขอเสร็จก่อนเว็บตัดการเชื่อมต่อ
+    คืน (แถวดิบยังไม่รวมวัน, state ใหม่, จำนวนหน้าทั้งไฟล์, จำนวนหน้าที่ข้าม, สาเหตุล่าสุด)
+    อ่านครบทุกช่วงแล้วให้เรียก finish_rows() กับแถวของทุกช่วงรวมกัน"""
+    global _llm_failed
+    if ocr is None:
+        ocr = load_ocr()
+    state = state if isinstance(state, dict) else {}
+    if page_start <= 1 or not state:
+        _llm_failed = False  # ช่วงแรกของไฟล์: รีเซ็ต เหมือน process_pdf
+        state = {}
+    else:
+        _llm_failed = bool(state.get("llm_failed"))
+    SHEET["latin_names"] = bool(state.get("latin_names"))
+    layout = layout_from_state(state.get("layout"))
+    turn = int(state.get("turn") or 0)
+    splitter = NameSplitter(list_csv)
+    total = check_pdf(pdf_path, MAX_PAGES_CHUNKED)
+    try:
+        pages_iter = render_range(pdf_path, page_start, page_end)
+    except MemoryError:
+        raise SheetError("ไฟล์ใหญ่เกินกว่าที่เครื่อง OCR จะเปิดได้ กรุณาแบ่งไฟล์ให้เล็กลงแล้วลองใหม่")
+    except Exception as exc:  # noqa: BLE001
+        raise SheetError("เปิดไฟล์ PDF ไม่ได้ ไฟล์อาจเสียหรือมีรหัสผ่าน กรุณาตรวจไฟล์แล้วลองใหม่") from exc
+    rows, layout, turn, skipped, last_reason = read_pages(ocr, pages_iter, splitter, header_out, pages_out,
+                                                         layout, turn)
+    new_state = {
+        "layout": layout_to_state(layout),
+        "turn": int(turn),
+        "latin_names": bool(SHEET["latin_names"]),
+        "llm_failed": bool(_llm_failed),
+    }
+    return rows, new_state, total, skipped, last_reason
+
+
+def process_pdf(pdf_path, list_csv=None, ocr=None, header_out=None, pages_out=None):
+    """OCR ทั้งไฟล์ คืนค่า list ของ dict ตามคอลัมน์ OUT_COLUMNS (ใช้ทั้งจาก command line และ ocr_api.py)
+    header_out: ถ้าส่ง list มา จะเติมบรรทัดหัวกระดาษ (ชื่อหลักสูตร หน่วยงาน วันที่) ให้
+    pages_out: ถ้าส่ง list มา จะเติมรูปแต่ละหน้า (JPEG base64) ให้"""
+    if ocr is None:
+        ocr = load_ocr()
+    global _llm_failed
+    _llm_failed = False  # รีเซ็ตต่อไฟล์ เผื่อ Bifrost/Ollama สะดุดชั่วคราวในไฟล์ก่อนหน้า
+    splitter = NameSplitter(list_csv)
+    SHEET["latin_names"] = False
+    check_pdf(pdf_path)
+    try:
+        pages_iter = list(enumerate(sc.render(pdf_path), 1))
+    except MemoryError:
+        raise SheetError("ไฟล์ใหญ่เกินกว่าที่เครื่อง OCR จะเปิดได้ กรุณาแบ่งไฟล์ให้เล็กลงแล้วลองใหม่")
+    except Exception as exc:  # noqa: BLE001
+        raise SheetError("เปิดไฟล์ PDF ไม่ได้ ไฟล์อาจเสียหรือมีรหัสผ่าน กรุณาตรวจไฟล์แล้วลองใหม่") from exc
+    if not pages_iter:
+        raise SheetError("ไฟล์ PDF ไม่มีหน้าให้อ่าน")
+    rows, _layout, _turn, skipped, last_reason = read_pages(ocr, pages_iter, splitter, header_out, pages_out,
+                                                           None, 0)
+    return finish_rows(rows, skipped, last_reason)
 
 
 def main():
