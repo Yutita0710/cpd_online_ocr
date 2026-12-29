@@ -28,11 +28,12 @@ def process_text(pdf_path, ocr):
     return pages
 
 
-def process_text_range(pdf_path, ocr, page_start, page_end):
+def process_text_range(pdf_path, ocr, page_start, page_end, page_offset=0):
     """อ่านเฉพาะหน้า page_start..page_end (ส่งทีละช่วงหน้า ให้แต่ละคำขอเสร็จก่อนเว็บตัดการเชื่อมต่อ)
-    คืน (หน้าในช่วงนี้, จำนวนหน้าทั้งไฟล์) ช่วงที่ไม่มีหน้าอ่านได้ไม่ถือว่าผิด"""
+    คืน (หน้าในช่วงนี้, จำนวนหน้าทั้งไฟล์) ช่วงที่ไม่มีหน้าอ่านได้ไม่ถือว่าผิด
+    page_offset: ไฟล์นี้เป็นส่วนที่เบราว์เซอร์ตัดมา เลขหน้าที่คืนเป็นเลขหน้าของไฟล์จริง"""
     total = ocr_sheet.check_pdf(pdf_path, ocr_sheet.MAX_PAGES_CHUNKED)
-    pages = read_text_pages(ocr_sheet.render_range(pdf_path, page_start, page_end), ocr, None)
+    pages = read_text_pages(ocr_sheet.render_range(pdf_path, page_start, page_end, page_offset), ocr, None)
     return pages, total
 
 

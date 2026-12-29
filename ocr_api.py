@@ -151,6 +151,8 @@ class Handler(BaseHTTPRequestHandler):
             # ส่งทีละช่วงหน้า: page_start..page_end (เริ่มที่ 1) ไม่ส่ง = อ่านทั้งไฟล์ในคำขอเดียวเหมือนเดิม
             page_start = int(data.get("page_start") or 0)
             page_end = int(data.get("page_end") or 0)
+            # page_offset > 0 = เบราว์เซอร์ตัด PDF มาเฉพาะช่วงนี้ (หน้า 1 ของไฟล์ที่ส่งมา = หน้า page_offset + 1 ของไฟล์จริง)
+            page_offset = int(data.get("page_offset") or 0)
         except (ValueError, TypeError):
             self.send_json(400, {"ok": False, "error": "ข้อมูลที่ส่งมาไม่ถูกต้อง (ไฟล์อาจส่งมาไม่ครบ) กรุณาลองใหม่"})
             return
@@ -161,9 +163,13 @@ class Handler(BaseHTTPRequestHandler):
             self.merge_rows(course_code, data)
             return
         chunked = page_start > 0
-        if chunked and (page_end < page_start or page_end - page_start + 1 > MAX_CHUNK_PAGES):
+        if chunked and (page_end < page_start or page_end - page_start + 1 > MAX_CHUNK_PAGES
+                        or page_offset < 0 or page_offset >= page_start):
             self.send_json(400, {"ok": False, "error": f"ช่วงหน้าไม่ถูกต้อง (ครั้งละไม่เกิน {MAX_CHUNK_PAGES} หน้า)"})
             return
+        # เลขหน้าในไฟล์ที่ส่งมา (ไฟล์ที่ตัดมาแล้ว = เริ่มที่ 1)
+        local_start = page_start - page_offset
+        local_end = page_end - page_offset
         if not pdf.startswith(b"%PDF-"):
             self.send_json(400, {"ok": False, "error": "ไฟล์นี้ไม่ใช่ PDF จริง (อาจเป็นรูปหรือไฟล์อื่นที่เปลี่ยนชื่อเป็น .pdf)"})
             return
@@ -186,7 +192,9 @@ class Handler(BaseHTTPRequestHandler):
             started = time.time()
             if chunked and mode == "text":
                 with OCR_LOCK:
-                    text_pages, total = ocr_text.process_text_range(pdf_path, OCR_ENGINE, page_start, page_end)
+                    text_pages, total = ocr_text.process_text_range(pdf_path, OCR_ENGINE, local_start, local_end,
+                                                                    page_offset)
+                total += page_offset
                 seconds = round(time.time() - started, 1)
                 log(f"OCR text {course_code} หน้า {page_start}-{page_end}/{total}: {len(text_pages)} หน้า {seconds} วินาที")
                 self.send_json(200, {"ok": True, "mode": "text", "text_pages": text_pages, "page_count": total,
@@ -198,7 +206,8 @@ class Handler(BaseHTTPRequestHandler):
                     header = []
                     pages = []
                     rows, state, total, skipped, last_reason = ocr_sheet.process_page_range(
-                        pdf_path, page_start, page_end, list_path, OCR_ENGINE, header, pages, state)
+                        pdf_path, local_start, local_end, list_path, OCR_ENGINE, header, pages, state, page_offset)
+                total += page_offset
                 seconds = round(time.time() - started, 1)
                 log(f"OCR {course_code} หน้า {page_start}-{page_end}/{total}: {len(rows)} แถว {seconds} วินาที")
                 # แถวยังไม่รวมวัน / ไม่มีลำดับบนใบ เบราว์เซอร์รวมทุกช่วงแล้วส่ง mode=merge

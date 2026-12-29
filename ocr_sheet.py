@@ -1457,15 +1457,16 @@ def check_pdf(pdf_path, max_pages=MAX_PAGES):
         doc.close()
 
 
-def render_range(pdf_path, page_start, page_end):
-    """รูปขาวดำของหน้า page_start..page_end (เริ่มที่ 1, รวมหน้าสุดท้าย) คืน [(เลขหน้า, รูป), ...]"""
+def render_range(pdf_path, page_start, page_end, page_offset=0):
+    """รูปขาวดำของหน้า page_start..page_end (เริ่มที่ 1, รวมหน้าสุดท้าย) คืน [(เลขหน้า, รูป), ...]
+    page_offset: ไฟล์นี้เป็นส่วนที่เบราว์เซอร์ตัดมา (หน้า 1 ของไฟล์ = หน้า page_offset + 1 ของไฟล์จริง)"""
     out = []
     doc = sc.pymupdf.open(pdf_path)
     try:
         for index in range(page_start - 1, min(page_end, doc.page_count)):
             pix = doc[index].get_pixmap(dpi=sc.DPI, colorspace=sc.pymupdf.csGRAY)
             gray = sc.np.frombuffer(pix.samples, sc.np.uint8).reshape(pix.h, pix.w)
-            out.append((index + 1, gray))
+            out.append((index + 1 + page_offset, gray))
     finally:
         doc.close()
     return out
@@ -1546,7 +1547,7 @@ def finish_rows(rows, skipped=0, last_reason=""):
 
 
 def process_page_range(pdf_path, page_start, page_end, list_csv=None, ocr=None, header_out=None,
-                       pages_out=None, state=None):
+                       pages_out=None, state=None, page_offset=0):
     """อ่านเฉพาะหน้า page_start..page_end ต่อจากช่วงก่อนหน้า (state) ให้แต่ละคำขอเสร็จก่อนเว็บตัดการเชื่อมต่อ
     คืน (แถวดิบยังไม่รวมวัน, state ใหม่, จำนวนหน้าทั้งไฟล์, จำนวนหน้าที่ข้าม, สาเหตุล่าสุด)
     อ่านครบทุกช่วงแล้วให้เรียก finish_rows() กับแถวของทุกช่วงรวมกัน"""
@@ -1554,7 +1555,7 @@ def process_page_range(pdf_path, page_start, page_end, list_csv=None, ocr=None, 
     if ocr is None:
         ocr = load_ocr()
     state = state if isinstance(state, dict) else {}
-    if page_start <= 1 or not state:
+    if page_start + page_offset <= 1 or not state:
         _llm_failed = False  # ช่วงแรกของไฟล์: รีเซ็ต เหมือน process_pdf
         state = {}
     else:
@@ -1565,7 +1566,7 @@ def process_page_range(pdf_path, page_start, page_end, list_csv=None, ocr=None, 
     splitter = NameSplitter(list_csv)
     total = check_pdf(pdf_path, MAX_PAGES_CHUNKED)
     try:
-        pages_iter = render_range(pdf_path, page_start, page_end)
+        pages_iter = render_range(pdf_path, page_start, page_end, page_offset)
     except MemoryError:
         raise SheetError("ไฟล์ใหญ่เกินกว่าที่เครื่อง OCR จะเปิดได้ กรุณาแบ่งไฟล์ให้เล็กลงแล้วลองใหม่")
     except Exception as exc:  # noqa: BLE001
